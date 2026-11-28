@@ -285,14 +285,22 @@ const ICON = {
   clientes:'<circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-6 7-6s7 2 7 6"/><path d="M16 4.3a4 4 0 0 1 0 7.4M22 21c0-3-1.6-5-4-5.6"/>',
   producao:'<path d="M4 9h16v11H4z"/><path d="M4 13h16"/><circle cx="8" cy="16.5" r="1"/><path d="M8 6c0-1.5 1.5-1.5 1.5-3M12 6c0-1.5 1.5-1.5 1.5-3"/>',
   estatisticas:'<path d="M3 20h18"/><path d="M6 20v-7M11 20V5M16 20v-10M21 20v-4"/>',
+  mais:'<circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/>',
   definicoes:'<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'
 };
 const NAV = [['inicio','Início'],['encomendas','Encomendas'],['feiras','Feiras'],['producao','Produção'],['stock','Stock'],['receitas','Receitas'],['ingredientes','Ingredientes'],['clientes','Clientes'],['estatisticas','Estatísticas'],['definicoes','Definições']];
 const svg = k => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+ICON[k]+'</svg>';
+const MNAV_MAIN = ['inicio','encomendas','feiras','producao'];
 function renderNav(){
-  const html = NAV.map(([k,l])=>'<a href="#'+k+'"'+(ui.view===k?' aria-current="page"':'')+'>'+svg(k)+'<span>'+l+'</span></a>').join('');
-  document.getElementById('nav').innerHTML = html;
-  document.getElementById('mnav').innerHTML = html;
+  const link = ([k,l],extra) => '<a href="#'+k+'"'+(ui.view===k?' aria-current="page"':'')+(extra||'')+'>'+svg(k)+'<span>'+l+'</span></a>';
+  document.getElementById('nav').innerHTML = NAV.map(x=>link(x)).join('');
+  // no telemóvel: 4 secções principais + "Mais" com as restantes
+  const inMore = !MNAV_MAIN.includes(ui.view) && ui.view!=='caixa';
+  document.getElementById('mnav').innerHTML = NAV.filter(([k])=>MNAV_MAIN.includes(k)).map(x=>link(x)).join('')+
+    '<a href="#" data-act="moreNav"'+(inMore?' aria-current="page"':'')+'>'+svg('mais')+'<span>'+(inMore?(NAV.find(x=>x[0]===ui.view)||['','Mais'])[1]:'Mais')+'</span></a>';
+}
+function moreNav(){
+  openModal('Mais', '<div class="morenav">'+NAV.filter(([k])=>!MNAV_MAIN.includes(k)).map(([k,l])=>'<a href="#'+k+'" data-act="closeModal"'+(ui.view===k?' aria-current="page"':'')+'>'+svg(k)+'<span>'+l+'</span></a>').join('')+'</div>', {noFooter:true, narrow:true, noFocus:true});
 }
 
 /* ===================== Modais ===================== */
@@ -1291,7 +1299,8 @@ function vCaixa(){
       (ui.pay==='dinheiro'?'<label class="f">Recebido (€)<input id="recv" inputmode="decimal" value="'+esc(ui.received)+'" placeholder="0,00"></label><div class="quick">'+['exato',5,10,20,50].map(v=>'<button class="btn sm" data-act="posQuick" data-v="'+v+'">'+(v==='exato'?'Exato':v+' €')+'</button>').join('')+'</div>'+
         '<div class="change" id="chg"><span>Troco</span><span class="num">'+(rec>=tot&&tot>0?eur(rec-tot):'—')+'</span></div>':'')+
       '<button class="btn pri" style="width:100%;margin-top:12px;min-height:54px;font-size:18px" data-act="posSale"'+(ui.cart.length?'':' disabled')+'>Concluir venda</button>'+
-    '</aside></div>';
+    '</aside></div>'+
+    (ui.cart.length?'<div class="posbar"><span>'+ui.cart.reduce((s,c)=>s+c.qty,0)+' item(s) · <b class="num">'+eur(tot)+'</b></span><button class="btn yel" data-act="posGoCart">Pagamento</button></div>':'');
 }
 function posAddRecipe(rid){
   const f=posFair(); if(!f) return; const r=R(rid); if(!r||!f.loaded[rid]) { toast('Esse sabor não foi trazido para esta feira.',true); return; }
@@ -1435,6 +1444,8 @@ const ACT = {
     const ok=await ask('Anular a última venda?', eur(s.total)+' · '+s.items.map(i=>i.qty+'× '+(i.kind==='box'?'Caixa':esc(R(i.rid)?.name||'?'))).join(', '),'Anular venda'); if(!ok) return;
     const bx=s.items.filter(i=>i.kind==='box').reduce((a,i)=>a+i.qty,0); if(bx) restoreList(S.settings.boxMaterials,bx);
     f.sales.pop(); save(); renderMain(); toast('Venda anulada'); },
+  posGoCart(){ const c=document.querySelector('.cart'); if(c) c.scrollIntoView({behavior:'smooth',block:'start'}); },
+  moreNav(){ moreNav(); },
   posExit(){ const f=posFair(); if(f){ ui.fairId=f.id; } location.hash='feiras'; },
   editMats(el){ matsModal(el.dataset.k); },
   prodFill(el){ prodFillFromOrders(); if(el.dataset.go) location.hash='producao'; else renderMain(); },
@@ -1457,7 +1468,7 @@ const ACT = {
 document.addEventListener('click', e=>{
   const el=e.target.closest('[data-act]'); if(!el) return;
   const fn=ACT[el.dataset.act]; if(!fn) return;
-  if (el.tagName!=='A') e.preventDefault();
+  if (el.tagName!=='A' || el.getAttribute('href')==='#') e.preventDefault();
   fn(el,e);
 });
 document.addEventListener('input', e=>{
