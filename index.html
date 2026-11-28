@@ -65,6 +65,7 @@ img{max-width:100%}
   repeating-conic-gradient(var(--must) 0 25%, #E3B26A 0 50%) 0 0/32px 32px;
   -webkit-mask:radial-gradient(130% 70% at 50% 120%, #000 60%, transparent 61%);mask:radial-gradient(130% 70% at 50% 120%, #000 60%, transparent 61%)}
 main{padding:28px clamp(16px,3vw,40px) 60px;min-width:0}
+.app>div{min-width:0}
 .topbar{display:none}
 .mnav{display:none}
 
@@ -211,6 +212,13 @@ details summary{list-style:none}
 
 .prow{display:grid;grid-template-columns:12px minmax(0,1fr) 78px;gap:10px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
 .prow .swatch{margin:0}
+.tabs{display:flex;gap:4px;overflow-x:auto;margin:0 0 16px;border-bottom:2px solid var(--line);scrollbar-width:none}
+.tabs button{border:0;background:transparent;padding:10px 16px;font-weight:600;font-size:15px;color:var(--muted);cursor:pointer;white-space:nowrap;border-bottom:3px solid transparent;margin-bottom:-2px}
+.tabs button[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--bord)}
+.tabs button:hover{color:var(--ink)}
+.pbar{height:14px;border-radius:10px;background:var(--panel-2);overflow:hidden;border:1px solid var(--line);margin-top:6px}
+.pbar i{display:block;height:100%;background:repeating-linear-gradient(-45deg,var(--must) 0 10px,#E8BB57 10px 20px)}
+.pbar.done i{background:var(--ok)}
 
 /* ---------- login & sync ---------- */
 body:not(.in) .app, body:not(.in) .mnav{display:none}

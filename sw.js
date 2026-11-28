@@ -1,7 +1,7 @@
 // Guarda a app no telemóvel para abrir mesmo sem rede (ex.: numa feira).
 // Os dados em si ficam na cache offline do Firestore.
 // Ao publicar uma versão nova da app, aumenta o número abaixo.
-const CACHE = 'omc-v1';
+const CACHE = 'omc-v2';
 const SHELL = ['./', './index.html', './app.js', './firebase-config.js', './logo.png', './icon-192.png', './icon-512.png', './manifest.webmanifest'];
 
 self.addEventListener('install', e => {

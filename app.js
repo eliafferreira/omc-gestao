@@ -9,7 +9,7 @@ import { firebaseConfig } from './firebase-config.js';
 // (ingredients, recipes, orders, customers, fairs...) para migrar 1:1 para Firestore.
 let S = null;
 let storageOk = true;
-const ui = { view:'inicio', month:null, fairId:null, cart:[], pay:'dinheiro', received:'', orderFilter:'ativas', custQ:'', ingQ:'', ingKind:'todos', stats:{preset:'mes',gran:'auto',from:'',to:''}, prodFocus:null };
+const ui = { view:'inicio', month:null, fairId:null, cart:[], pay:'dinheiro', received:'', orderFilter:'ativas', custQ:'', ingQ:'', ingKind:'todos', stats:{preset:'mes',gran:'auto',from:'',to:'',tab:'resumo',sort:'qty'}, prodFocus:null };
 
 const FLAVORS = [
   ['Nutella','NUT','#6B3A22'],['Bueno','BUE','#D9B77A'],['Biscoff','BIS','#C47A3A'],['Pistache','PIS','#93AD5E'],
@@ -27,7 +27,7 @@ const FAIR_COSTS = [['inscricao','Inscrição'],['combustivel','Combustível'],[
 function seed(){
   return {
     schema:1,
-    settings:{ boxPrice:0, shippingCharged:5.99, shippingCost:5.99, fees:{dinheiro:0,mbway:0,transferencia:0,cartao:0}, onlineMaterials:[], boxMaterials:[], theme:'auto' },
+    settings:{ boxPrice:0, shippingCharged:5.99, shippingCost:5.99, fees:{dinheiro:0,mbway:0,transferencia:0,cartao:0}, onlineMaterials:[], boxMaterials:[], theme:'auto', marginAlert:60, dormantDays:60, goalRevenue:0, goalProfit:0 },
     ingredients:[],
     recipes: FLAVORS.map(([name,code,color])=>({ id:uid(), name, code, color, seasonal:false, active:true, price:0, createdAt:today(),
       versions:[{v:1,date:today(),yield:1,items:[],packaging:[],notes:''}] })),
@@ -346,11 +346,12 @@ function vInicio(){
   if (noCost.length) alerts.push('<div class="li"><span class="dot" style="background:var(--warn)"></span><div class="grow"><div class="t">'+noCost.length+' receita(s) por preencher</div><div class="small muted">Sem ingredientes não há custo nem margem.</div></div><a class="btn sm" href="#receitas">Abrir</a></div>');
   const res=reserved(); const toMake=Object.entries(res).filter(([rid,q])=>q>stq(rid));
   if (toMake.length) alerts.push('<div class="li"><span class="dot" style="background:var(--warn)"></span><div class="grow"><div class="t">Falta produzir para encomendas</div><div class="small muted">'+toMake.map(([rid,q])=>esc(R(rid)?.name||'?')+' · '+(q-stq(rid))).join(', ')+'</div></div><button class="btn sm" data-act="prodFill" data-go="1">Planear</button></div>');
+  for (const r of lowMargin()) alerts.push('<div class="li"><span class="dot" style="background:var(--bad)"></span><div class="grow"><div class="t">Margem baixa no '+esc(r.name)+'</div><div class="small muted">'+pct((n(r.price)-costOf(r).total)/n(r.price))+' (o teu limite é '+n(S.settings.marginAlert)+'%) · custo '+eur(costOf(r).total)+' por cookie</div></div><a class="btn sm" href="#estatisticas" data-act="statsTab" data-k="custos">Ver</a></div>');
   if (unpaid.length) alerts.push('<div class="li"><span class="dot"></span><div class="grow"><div class="t">'+unpaid.length+' encomenda(s) por pagar</div><div class="small muted">'+eur(unpaid.reduce((s,o)=>s+orderTotal(o),0))+' a receber</div></div><a class="btn sm" href="#encomendas" data-act="filterUnpaid">Ver</a></div>');
   const kpi=(l,v,sub,cls)=>'<div class="kpi"><span>'+l+'</span><b class="num'+(cls?' '+cls:'')+'">'+v+'</b>'+(sub?'<small>'+sub+'</small>':'')+'</div>';
   return '<div class="head"><div><h1>Início</h1><p>'+monthLabel(m)+': o que está para sair e o que precisa de atenção.</p></div>'+
     '<div class="row"><button class="btn pri" data-act="newOrder">Nova encomenda</button><a class="btn" href="#producao">Produção</a></div></div>'+
-    '<div class="kpis">'+kpi('Faturado este mês',eur(k.revenue),k.tx+' vendas')+kpi('Lucro líquido',eur(k.net),k.revenue?'margem '+pct(k.net/k.revenue):'',k.net<0?'neg':'')+
+    '<div class="kpis">'+kpi('Faturado este mês',eur(k.revenue),n(S.settings.goalRevenue)?pct(k.revenue/n(S.settings.goalRevenue))+' da meta de '+eur(n(S.settings.goalRevenue)):k.tx+' vendas')+kpi('Lucro líquido',eur(k.net),k.revenue?'margem '+pct(k.net/k.revenue):'',k.net<0?'neg':'')+
       kpi('Encomendas em aberto',open.length,open.reduce((s,o)=>s+orderCookies(o),0)+' cookies')+kpi('A receber',eur(unpaid.reduce((s,o)=>s+orderTotal(o),0)),unpaid.length+' por pagar')+'</div>'+
     '<div class="row" style="justify-content:flex-end;margin:-6px 0 16px"><a class="btn sm ghost" href="#estatisticas">Ver estatísticas</a></div>'+
     '<div class="grid g2" style="align-items:start">'+
@@ -763,153 +764,419 @@ async function prodRegister(){
   commit(); toast(P.total+' cookies adicionadas ao stock');
 }
 
-/* ===================== Estatísticas ===================== */
+/* ===================== Estatísticas (página CFO) ===================== */
 const PRESETS=[['30d','30 dias'],['mes','Este mês'],['mesant','Mês passado'],['3m','3 meses'],['ano','Este ano'],['tudo','Tudo']];
+const STABS=[['resumo','Resumo'],['sabores','Sabores'],['clientes','Clientes'],['custos','Custos e preços'],['metas','Metas e previsões'],['feiras','Feiras']];
+const CH_COL={instagram:'var(--bord)',whatsapp:'#2F7A46',outro:'var(--muted)',feira:'var(--must)'};
+const CH_NAME={instagram:'Instagram',whatsapp:'WhatsApp',outro:'Outro',feira:'Feiras'};
 function presetRange(p){
   const t=today(); const m=t.slice(0,7);
   if (p==='30d') return [addDays(t,-29),t];
   if (p==='mes') return [m+'-01',monthEnd(m)];
   if (p==='mesant'){ const pm=shiftMonth(m,-1); return [pm+'-01',monthEnd(pm)]; }
   if (p==='3m') return [shiftMonth(m,-2)+'-01',monthEnd(m)];
-  if (p==='ano') return [t.slice(0,4)+'-01-01',t.slice(0,4)+'-12-31'];
-  const all=[...S.orders.map(o=>(o.deliveryDate||o.createdAt||'').slice(0,10)),...S.fairs.map(f=>f.date)].filter(Boolean).sort();
+  if (p==='ano') return [t.slice(0,4)+'-01-01',t];
+  const all=[...S.orders.map(o=>orderDate(o)),...S.fairs.map(f=>f.date)].filter(Boolean).sort();
   return [all[0]||m+'-01', (all[all.length-1]||t)>t?all[all.length-1]:t];
 }
+const orderDate = o => (o.deliveryDate||o.createdAt||'').slice(0,10);
 function bucketKey(s,g){ if(g==='dia') return s; if(g==='mes') return s.slice(0,7); const d=pd(s); return addDays(s,-((d.getDay()+6)%7)); }
-function bucketKeys(from,to,g){
-  const out=[]; let k=bucketKey(from,g);
-  while (k<=to){ out.push(k); k = g==='dia'?addDays(k,1): g==='semana'?addDays(k,7): shiftMonth(k,1); }
-  return out;
+function bucketKeys(from,to,g){ const out=[]; let k=bucketKey(from,g); while (k<=to && out.length<400){ out.push(k); k = g==='dia'?addDays(k,1): g==='semana'?addDays(k,7): shiftMonth(k,1); } return out; }
+function bucketLabel(k,g){ if (g==='mes'){ const s=pd(k+'-01').toLocaleDateString('pt-PT',{month:'short'}); return s.replace('.','')+' '+k.slice(2,4); } return k.slice(8,10)+'/'+k.slice(5,7); }
+function firstOrderMap(){ // primeira encomenda de sempre de cada cliente
+  const m={}; for (const o of S.orders){ if(o.status==='cancelada'||!o.customerId) continue; const d=orderDate(o); const cur=m[o.customerId]; if(!cur || d<cur.d || (d===cur.d && o.number<cur.n)) m[o.customerId]={d,n:o.number,id:o.id}; } return m;
 }
-function bucketLabel(k,g){
-  if (g==='mes'){ const s=pd(k+'-01').toLocaleDateString('pt-PT',{month:'short'}); return s.replace('.','')+' '+k.slice(2,4); }
-  return k.slice(8,10)+'/'+k.slice(5,7);
-}
+
 function rangeStats(from,to,g){
   g=g||'mes';
   const inR=s=>s&&s>=from&&s<=to;
-  const k={online:0,shipCharged:0,fair:0,goods:0,ship:0,fees:0,fairCosts:0,fairGoods:0,breaks:0,fixed:fixedInRange(from,to),cookies:0,tx:0,
-    flavors:{},channels:{instagram:{rev:0,n:0},whatsapp:{rev:0,n:0},outro:{rev:0,n:0},feira:{rev:0,n:0}},pay:{},fairs:[],customers:{},breakReasons:{},buckets:{}};
-  const B=key=>k.buckets[key]||(k.buckets[key]={online:0,fair:0,profit:0});
+  const first=firstOrderMap();
+  const k={online:0,shipCharged:0,fair:0,goods:0,ship:0,shipN:0,fees:0,fairCosts:0,fairGoods:0,breaks:0,fixed:fixedInRange(from,to<today()?to:today()),cookies:0,tx:0,orders:0,
+    flavors:{},channels:{},pay:{},fairs:[],customers:{},breakReasons:{},buckets:{},fb:{},cities:{},boxRev:0,boxQty:0,hours:{},produced:{},breakQty:{},fairLeft:{},
+    newRev:0,retRev:0,newCust:new Set(),retCust:new Set()};
+  for (const c of ['instagram','whatsapp','outro','feira']) k.channels[c]={rev:0,n:0,cust:new Set()};
+  const B=key=>k.buckets[key]||(k.buckets[key]={online:0,fair:0,profit:0,newRev:0,retRev:0});
+  const FB=(key,rid,q)=>{ const b=k.fb[key]||(k.fb[key]={}); b[rid]=(b[rid]||0)+q; };
   const addF=(rid,q,rev,cost)=>{ const f=k.flavors[rid]||(k.flavors[rid]={q:0,rev:0,cost:0}); f.q+=q; f.rev+=rev; f.cost+=cost; };
   const uc=rid=>{ const r=R(rid); return r?costOf(r).total:0; };
   for (const o of S.orders){
-    const d=(o.deliveryDate||o.createdAt||'').slice(0,10); if(o.status==='cancelada'||!inR(d)) continue;
-    const tot=orderTotal(o);
-    k.online+=orderSubtotal(o); k.shipCharged+=orderShipCharged(o); k.goods+=orderGoodsCost(o); k.ship+=orderShipCost(o); k.fees+=orderFee(o); k.tx++;
-    const ch=k.channels[o.channel]||k.channels.outro; ch.rev+=tot; ch.n++;
+    const d=orderDate(o); if(o.status==='cancelada'||!inR(d)) continue;
+    const tot=orderTotal(o), bk=bucketKey(d,g);
+    k.online+=orderSubtotal(o); k.shipCharged+=orderShipCharged(o); k.goods+=orderGoodsCost(o); k.ship+=orderShipCost(o); k.fees+=orderFee(o); k.tx++; k.orders++;
+    if (o.shipping==='dpd') k.shipN++;
+    const ch=k.channels[o.channel]||k.channels.outro; ch.rev+=tot; ch.n++; if(o.customerId) ch.cust.add(o.customerId);
     if (o.paid&&o.payMethod) k.pay[o.payMethod]=(k.pay[o.payMethod]||0)+tot;
-    if (o.customerId) k.customers[o.customerId]=(k.customers[o.customerId]||0)+tot;
+    if (o.customerId){ const c=k.customers[o.customerId]||(k.customers[o.customerId]={rev:0,n:0}); c.rev+=tot; c.n++;
+      const c2=C(o.customerId); const city=(c2&&c2.city||'').trim()||'Sem localidade'; k.cities[city]=(k.cities[city]||0)+tot;
+      const isNew = first[o.customerId] && first[o.customerId].id===o.id;
+      if (isNew){ k.newRev+=tot; k.newCust.add(o.customerId); B(bk).newRev+=tot; } else { k.retRev+=tot; k.retCust.add(o.customerId); B(bk).retRev+=tot; } }
     for (const l of o.lines){
-      if (l.type==='cookie') addF(l.recipeId,l.qty,l.qty*l.unitPrice,l.qty*uc(l.recipeId));
-      else { const share=l.unitPrice/Math.max(1,l.contents.length); for (const rid of l.contents) addF(rid,l.qty,l.qty*share,l.qty*uc(rid)); }
+      if (l.type==='cookie'){ addF(l.recipeId,l.qty,l.qty*l.unitPrice,l.qty*uc(l.recipeId)); FB(bk,l.recipeId,l.qty); }
+      else { k.boxRev+=l.qty*l.unitPrice; k.boxQty+=l.qty; const share=l.unitPrice/Math.max(1,l.contents.length); for (const rid of l.contents){ addF(rid,l.qty,l.qty*share,l.qty*uc(rid)); FB(bk,rid,l.qty); } }
     }
     k.cookies+=orderCookies(o);
-    const b=B(bucketKey(d,g)); b.online+=tot; b.profit+=orderProfit(o);
+    const b=B(bk); b.online+=tot; b.profit+=orderProfit(o);
   }
   for (const f of S.fairs){
     if (f.status==='plano'||!inR(f.date)) continue;
-    const rev=fairRevenue(f), fees=fairFees(f), fx=fairFixed(f), goods=fairLoadedCost(f)+fairBoxMat(f);
+    const rev=fairRevenue(f), fees=fairFees(f), fx=fairFixed(f), goods=fairLoadedCost(f)+fairBoxMat(f), bk=bucketKey(f.date,g);
     k.fair+=rev; k.fees+=fees; k.fairCosts+=fx; k.fairGoods+=goods; k.tx+=f.sales.length;
     k.channels.feira.rev+=rev; k.channels.feira.n+=f.sales.length;
-    for (const s of f.sales){ k.pay[s.method]=(k.pay[s.method]||0)+s.total;
+    for (const s of f.sales){ k.pay[s.method]=(k.pay[s.method]||0)+s.total; const h=new Date(s.time).getHours(); k.hours[h]=(k.hours[h]||0)+s.total;
       for (const it of s.items){
-        if (it.kind==='cookie'){ addF(it.rid,it.qty,it.qty*it.price,it.qty*(f.unitCost[it.rid]||0)); k.cookies+=it.qty; }
-        else { const share=it.price/Math.max(1,it.contents.length); for (const rid of it.contents){ addF(rid,it.qty,it.qty*share,it.qty*(f.unitCost[rid]||0)); k.cookies+=it.qty; } }
+        if (it.kind==='cookie'){ addF(it.rid,it.qty,it.qty*it.price,it.qty*(f.unitCost[it.rid]||0)); FB(bk,it.rid,it.qty); k.cookies+=it.qty; }
+        else { k.boxRev+=it.qty*it.price; k.boxQty+=it.qty; const share=it.price/Math.max(1,it.contents.length); for (const rid of it.contents){ addF(rid,it.qty,it.qty*share,it.qty*(f.unitCost[rid]||0)); FB(bk,rid,it.qty); k.cookies+=it.qty; } }
       }
     }
-    const sold=Object.values(fairSoldMap(f)).reduce((a,b)=>a+b,0), loaded=fairLoadedQty(f);
-    k.fairs.push({f,rev,profit:rev-fees-fx-goods,sold,loaded});
-    const b=B(bucketKey(f.date,g)); b.fair+=rev; b.profit+=rev-fees-fx-goods;
+    const sm=fairSoldMap(f); const sold=Object.values(sm).reduce((a,b)=>a+b,0), loaded=fairLoadedQty(f);
+    k.fairs.push({f,rev,profit:rev-fees-fx-goods,sold,loaded,fx});
+    const b=B(bk); b.fair+=rev; b.profit+=rev-fees-fx-goods;
   }
   for (const mv of S.movements){
-    if (mv.type!=='quebra'||!inR(mv.date.slice(0,10))) continue;
+    const d=(mv.date||'').slice(0,10); if(!inR(d)) continue;
+    if (mv.type==='producao') k.produced[mv.recipeId]=(k.produced[mv.recipeId]||0)+mv.qty;
+    if (mv.type!=='quebra') continue;
     const r=mv.reason||'Outro'; const x=k.breakReasons[r]||(k.breakReasons[r]={q:0,cost:0,fair:!!mv.fair}); x.q+=-mv.qty; x.cost+=n(mv.cost);
-    if (!mv.fair) k.breaks+=n(mv.cost);
+    if (mv.fair) k.fairLeft[mv.recipeId]=(k.fairLeft[mv.recipeId]||0)-mv.qty;
+    else { k.breaks+=n(mv.cost); k.breakQty[mv.recipeId]=(k.breakQty[mv.recipeId]||0)-mv.qty; }
   }
   k.revenue=k.online+k.shipCharged+k.fair;
   k.costs=k.goods+k.ship+k.fees+k.fairCosts+k.fairGoods+k.breaks+k.fixed;
   k.net=k.revenue-k.costs;
   return k;
 }
+
+/* ---------- gráficos ---------- */
 function niceStep(x){ if(x<=0) return 1; const p=Math.pow(10,Math.floor(Math.log10(x))); const f=x/p; return (f<=1?1:f<=2?2:f<=5?5:10)*p; }
-function evoChart(keys,buckets,g){
-  const W=820,H=260,pl=58,pr=10,pt=12,pb=30, iw=W-pl-pr, ih=H-pt-pb;
-  const vals=keys.map(k=>buckets[k]||{online:0,fair:0,profit:0});
-  let max=Math.max(1,...vals.map(v=>v.online+v.fair),...vals.map(v=>v.profit)), min=Math.min(0,...vals.map(v=>v.profit));
-  const step=niceStep((max-min)/4); max=Math.ceil(max/step)*step; min=Math.floor(min/step)*step;
-  const y=v=>pt+ih*(max-v)/((max-min)||1); const bw=iw/keys.length; const gap=Math.min(6,bw*.25);
-  let out='<svg viewBox="0 0 '+W+' '+H+'" width="100%" role="img" aria-label="Evolução das vendas" style="display:block;font-family:var(--ui)">';
-  for (let v=min; v<=max+1e-9; v+=step){ out+='<line x1="'+pl+'" x2="'+(W-pr)+'" y1="'+y(v)+'" y2="'+y(v)+'" stroke="var(--line)" '+(Math.abs(v)<1e-9?'stroke-width="1.5"':'stroke-dasharray="3 4"')+'/><text x="'+(pl-8)+'" y="'+(y(v)+4)+'" text-anchor="end" font-size="11" fill="var(--muted)">'+fmtN(v,0)+' €</text>'; }
-  const every=Math.ceil(keys.length/12);
-  keys.forEach((k,i)=>{ const v=vals[i]; const x=pl+i*bw+gap/2, w=bw-gap;
-    const yo=y(v.online), yf=y(v.online+v.fair), y0=y(0);
-    out+='<g><title>'+esc(bucketLabel(k,g))+' · online '+eur(v.online)+' · feiras '+eur(v.fair)+' · lucro '+eur(v.profit)+'</title>';
-    if (v.online) out+='<rect x="'+x+'" y="'+yo+'" width="'+w+'" height="'+(y0-yo)+'" fill="var(--bord)" rx="2"/>';
-    if (v.fair) out+='<rect x="'+x+'" y="'+yf+'" width="'+w+'" height="'+(yo-yf)+'" fill="var(--must)" rx="2"/>';
+function axis(min,max,unit){ const step=niceStep((max-min)/4||1); return {min:Math.floor(min/step)*step, max:Math.max(step,Math.ceil(max/step)*step), step, unit}; }
+function chartFrame(W,H,pl,pt,ih,ax,fmt){ let out=''; const y=v=>pt+ih*(ax.max-v)/((ax.max-ax.min)||1);
+  for (let v=ax.min; v<=ax.max+1e-9; v+=ax.step) out+='<line x1="'+pl+'" x2="'+(W-8)+'" y1="'+y(v)+'" y2="'+y(v)+'" stroke="var(--line)" '+(Math.abs(v)<1e-9?'stroke-width="1.5"':'stroke-dasharray="3 4"')+'/><text x="'+(pl-8)+'" y="'+(y(v)+4)+'" text-anchor="end" font-size="11" fill="var(--muted)">'+fmt(v)+'</text>';
+  return {out,y}; }
+// barras empilhadas + linha opcional
+function barsChart(keys,labels,series,line,fmt,Wd){
+  fmt=fmt||(v=>fmtN(v,0)+' €');
+  const W=Wd||820,H=250,pl=58,pt=12,pb=30,iw=W-pl-8,ih=H-pt-pb;
+  const tot=keys.map((_,i)=>series.reduce((s,x)=>s+(x.values[i]||0),0));
+  const lv=line?line.values:[];
+  const ax=axis(Math.min(0,...lv),Math.max(1,...tot,...lv));
+  const fr=chartFrame(W,H,pl,pt,ih,ax,fmt); const y=fr.y; let out='<svg viewBox="0 0 '+W+' '+H+'" width="100%" role="img" style="display:block;font-family:var(--ui)">'+fr.out;
+  const bw=iw/Math.max(1,keys.length), gap=Math.min(6,bw*.25), every=Math.ceil(keys.length/(W<600?6:12));
+  keys.forEach((k,i)=>{ let acc=0; const x=pl+i*bw+gap/2, w=Math.max(1,bw-gap);
+    out+='<g><title>'+esc(labels[i])+series.map(s=>' · '+esc(s.name)+' '+fmt(s.values[i]||0)).join('')+(line?' · '+esc(line.name)+' '+fmt(lv[i]||0):'')+'</title>';
+    for (const s of series){ const v=s.values[i]||0; if(v<=0) continue; out+='<rect x="'+x+'" y="'+y(acc+v)+'" width="'+w+'" height="'+(y(acc)-y(acc+v))+'" fill="'+s.color+'" rx="2"/>'; acc+=v; }
     out+='<rect x="'+(pl+i*bw)+'" y="'+pt+'" width="'+bw+'" height="'+ih+'" fill="transparent"/></g>';
-    if (i%every===0) out+='<text x="'+(pl+i*bw+bw/2)+'" y="'+(H-10)+'" text-anchor="middle" font-size="11" fill="var(--muted)">'+esc(bucketLabel(k,g))+'</text>';
-  });
-  const pts=vals.map((v,i)=>(pl+i*bw+bw/2)+','+y(v.profit)).join(' ');
-  out+='<polyline points="'+pts+'" fill="none" stroke="var(--ok)" stroke-width="2.5" stroke-linejoin="round"/>';
-  if (keys.length<=40) vals.forEach((v,i)=>{ out+='<circle cx="'+(pl+i*bw+bw/2)+'" cy="'+y(v.profit)+'" r="3" fill="var(--panel)" stroke="var(--ok)" stroke-width="2"/>'; });
+    if (i%every===0) out+='<text x="'+(pl+i*bw+bw/2)+'" y="'+(H-10)+'" text-anchor="middle" font-size="11" fill="var(--muted)">'+esc(labels[i])+'</text>'; });
+  if (line){ out+='<polyline points="'+lv.map((v,i)=>(pl+i*bw+bw/2)+','+y(v)).join(' ')+'" fill="none" stroke="'+line.color+'" stroke-width="2.5" stroke-linejoin="round"/>';
+    if (keys.length<=40) lv.forEach((v,i)=>{ out+='<circle cx="'+(pl+i*bw+bw/2)+'" cy="'+y(v)+'" r="3" fill="var(--panel)" stroke="'+line.color+'" stroke-width="2"/>'; }); }
   return out+'</svg>';
 }
-function delta(cur,prev){
+function linesChart(keys,labels,series,fmt){
+  fmt=fmt||(v=>fmtN(v,0));
+  const W=820,H=250,pl=48,pt=12,pb=30,iw=W-pl-8,ih=H-pt-pb;
+  const all=series.flatMap(s=>s.values); const ax=axis(0,Math.max(1,...all));
+  const fr=chartFrame(W,H,pl,pt,ih,ax,fmt); const y=fr.y; let out='<svg viewBox="0 0 '+W+' '+H+'" width="100%" role="img" style="display:block;font-family:var(--ui)">'+fr.out;
+  const step=keys.length>1?iw/(keys.length-1):0, every=Math.ceil(keys.length/12), X=i=>keys.length>1?pl+i*step:pl+iw/2;
+  keys.forEach((k,i)=>{ if(i%every===0) out+='<text x="'+X(i)+'" y="'+(H-10)+'" text-anchor="middle" font-size="11" fill="var(--muted)">'+esc(labels[i])+'</text>'; });
+  for (const s of series){ out+='<polyline points="'+s.values.map((v,i)=>X(i)+','+y(v)).join(' ')+'" fill="none" stroke="'+s.color+'" stroke-width="2.2" stroke-linejoin="round"><title>'+esc(s.name)+'</title></polyline>';
+    if (keys.length<=24) s.values.forEach((v,i)=>{ out+='<circle cx="'+X(i)+'" cy="'+y(v)+'" r="2.6" fill="'+s.color+'"><title>'+esc(s.name)+' · '+esc(labels[i])+': '+fmt(v)+'</title></circle>'; }); }
+  return out+'</svg>';
+}
+function sparkline(vals,color){
+  const W=110,H=28; if(vals.length<2) return ''; const mn=Math.min(...vals), mx=Math.max(...vals), r=(mx-mn)||1;
+  return '<svg viewBox="0 0 '+W+' '+H+'" width="'+W+'" height="'+H+'" aria-hidden="true"><polyline points="'+vals.map((v,i)=>(i*(W-4)/(vals.length-1)+2)+','+(H-3-(v-mn)/r*(H-6))).join(' ')+'" fill="none" stroke="'+(color||'var(--bord)')+'" stroke-width="2"/></svg>';
+}
+function matrixChart(pts){ // x = vendidas, y = margem
+  const W=820,H=340,pl=56,pr=30,pt=20,pb=40,iw=W-pl-pr,ih=H-pt-pb;
+  if(!pts.length) return '';
+  const maxQ=Math.max(1,...pts.map(p=>p.q)); const ys=pts.map(p=>p.m); const spread=Math.max(0.04,(Math.max(...ys)-Math.min(...ys))*0.15); const minM=Math.min(...ys)-spread, maxM=Math.max(...ys)+spread;
+  const X=q=>pl+iw*q/maxQ, Y=m=>pt+ih*(maxM-m)/((maxM-minM)||1);
+  const med=a=>{ const s=a.slice().sort((x,y)=>x-y); const h=s.length>>1; return s.length%2?s[h]:(s[h-1]+s[h])/2; };
+  const mq=med(pts.map(p=>p.q)), mm=med(ys);
+  let out='<svg viewBox="0 0 '+W+' '+H+'" width="100%" role="img" aria-label="Matriz volume e margem" style="display:block;font-family:var(--ui)">';
+  out+='<rect x="'+X(mq)+'" y="'+pt+'" width="'+(pl+iw-X(mq))+'" height="'+(Y(mm)-pt)+'" fill="color-mix(in srgb,var(--ok) 10%,transparent)"/>';
+  out+='<line x1="'+X(mq)+'" x2="'+X(mq)+'" y1="'+pt+'" y2="'+(pt+ih)+'" stroke="var(--line)" stroke-dasharray="4 4"/><line x1="'+pl+'" x2="'+(pl+iw)+'" y1="'+Y(mm)+'" y2="'+Y(mm)+'" stroke="var(--line)" stroke-dasharray="4 4"/>';
+  const ql=(x,y,t,a)=>'<text x="'+x+'" y="'+y+'" text-anchor="'+a+'" font-size="12" font-weight="600" fill="var(--muted)">'+t+'</text>';
+  out+=ql(pl+iw-6,pt+16,'Estrelas','end')+ql(pl+6,pt+16,'Nicho rentável','start')+ql(pl+iw-6,pt+ih-8,'Popular, margem baixa','end')+ql(pl+6,pt+ih-8,'A rever','start');
+  out+='<line x1="'+pl+'" x2="'+(pl+iw)+'" y1="'+(pt+ih)+'" y2="'+(pt+ih)+'" stroke="var(--muted)"/><line x1="'+pl+'" x2="'+pl+'" y1="'+pt+'" y2="'+(pt+ih)+'" stroke="var(--muted)"/>';
+  out+='<text x="'+(pl+iw/2)+'" y="'+(H-8)+'" text-anchor="middle" font-size="12" fill="var(--muted)">Cookies vendidas →</text><text x="14" y="'+(pt+ih/2)+'" text-anchor="middle" font-size="12" fill="var(--muted)" transform="rotate(-90 14 '+(pt+ih/2)+')">Margem →</text>';
+  // etiquetas: experimenta direita, esquerda, cima e baixo e fica com a primeira que não choca
+  const boxes=pts.map(p=>({x1:X(p.q)-10,x2:X(p.q)+10,y1:Y(p.m)-10,y2:Y(p.m)+10}));
+  const hit=(b)=>boxes.some(o=>b.x1<o.x2&&b.x2>o.x1&&b.y1<o.y2&&b.y2>o.y1) || b.x1<pl || b.x2>W-4 || b.y1<pt || b.y2>pt+ih;
+  for (const p of pts){ out+='<g><title>'+esc(p.name)+': '+p.q+' vendidas, margem '+pct(p.m)+'</title><circle cx="'+X(p.q)+'" cy="'+Y(p.m)+'" r="9" fill="'+esc(p.color)+'" stroke="var(--panel)" stroke-width="2"/></g>'; }
+  for (const p of pts.slice().sort((a,b)=>b.q-a.q)){
+    const x=X(p.q), y=Y(p.m), w=p.name.length*7.4+4, h=16;
+    const cands=[[x+13,y-h/2,'start'],[x-13-w,y-h/2,'end'],[x-w/2,y-12-h,'middle'],[x-w/2,y+12,'middle'],[x+13,y-h/2-15,'start'],[x+13,y-h/2+15,'start'],[x-13-w,y-h/2-15,'end'],[x-13-w,y-h/2+15,'end']];
+    let c=cands.find(([bx,by])=>!hit({x1:bx,x2:bx+w,y1:by,y2:by+h})) || cands[0];
+    boxes.push({x1:c[0],x2:c[0]+w,y1:c[1],y2:c[1]+h});
+    const tx = c[2]==='start'?c[0]: c[2]==='end'?c[0]+w: c[0]+w/2;
+    out+='<text x="'+tx+'" y="'+(c[1]+12)+'" text-anchor="'+c[2]+'" font-size="12.5" font-weight="600" fill="var(--ink)" pointer-events="none">'+esc(p.name)+'</text>';
+  }
+  return out+'</svg>';
+}
+function delta(cur,prev,inv){
   if (!prev) return '';
-  const d=(cur-prev)/Math.abs(prev);
-  return '<span class="tag '+(d>=0?'ok':'bad')+'">'+(d>=0?'▲ ':'▼ ')+pct(Math.abs(d))+'</span>';
+  const d=(cur-prev)/Math.abs(prev); const good=inv?d<=0:d>=0;
+  return '<span class="tag '+(good?'ok':'bad')+'">'+(d>=0?'▲ ':'▼ ')+pct(Math.abs(d))+'</span>';
 }
-function splitBar(parts){
-  const tot=parts.reduce((s,p)=>s+p.v,0)||1;
+function splitBar(parts,fmt){
+  fmt=fmt||eur; const tot=parts.reduce((s,p)=>s+p.v,0)||1;
   return '<div class="split">'+parts.filter(p=>p.v>0).map(p=>'<i style="width:'+(p.v/tot*100)+'%;background:'+p.c+'" title="'+esc(p.l)+'"></i>').join('')+'</div>'+
-    '<div class="legend">'+parts.map(p=>'<div class="row between small"><span><span class="swatch" style="background:'+p.c+'"></span>'+esc(p.l)+(p.sub?' <span class="muted">'+p.sub+'</span>':'')+'</span><b class="num">'+eur(p.v)+' <span class="muted" style="font-weight:500">'+pct(p.v/tot)+'</span></b></div>').join('')+'</div>';
+    '<div class="legend">'+parts.map(p=>'<div class="row between small"><span><span class="swatch" style="background:'+p.c+'"></span>'+esc(p.l)+(p.sub?' <span class="muted">'+p.sub+'</span>':'')+'</span><b class="num">'+fmt(p.v)+' <span class="muted" style="font-weight:500">'+pct(p.v/tot)+'</span></b></div>').join('')+'</div>';
 }
-function vEstatisticas(){
-  const st_=ui.stats;
-  let [from,to] = st_.preset==='custom' ? [st_.from||today().slice(0,8)+'01', st_.to||today()] : presetRange(st_.preset);
+const bar=(v,max,color)=>'<div class="margin-bar" style="flex:1;min-width:60px"><i style="width:'+(max?Math.max(0,v/max*100):0)+'%;background:'+(color||'var(--bord)')+'"></i></div>';
+const kpi=(l,v,sub,cls)=>'<div class="kpi"><span>'+l+'</span><b class="num'+(cls?' '+cls:'')+'">'+v+'</b>'+(sub?'<small>'+sub+'</small>':'<small>&nbsp;</small>')+'</div>';
+const panel=(title,body,extra)=>'<div class="panel"'+(extra||'')+'><h2>'+title+'</h2>'+body+'</div>';
+const note=t=>'<p class="small muted" style="margin:10px 0 0">'+t+'</p>';
+
+/* ---------- página ---------- */
+function statsCtx(){
+  const s_=ui.stats;
+  let [from,to] = s_.preset==='custom' ? [s_.from||today().slice(0,8)+'01', s_.to||today()] : presetRange(s_.preset);
   if (from>to) [from,to]=[to,from];
   const days=daysBetween(from,to);
-  const g = st_.gran==='auto' ? (days<=31?'dia':days<=120?'semana':'mes') : st_.gran;
-  const k=rangeStats(from,to,g);
-  const pFrom=addDays(from,-days), pTo=addDays(from,-1); const p=rangeStats(pFrom,pTo,g);
-  const keys=bucketKeys(from,to,g);
-  const avg=k.tx?k.revenue/k.tx:0;
-  const kpi=(l,v,sub,cls)=>'<div class="kpi"><span>'+l+'</span><b class="num'+(cls?' '+cls:'')+'">'+v+'</b>'+(sub?'<small>'+sub+'</small>':'')+'</div>';
-  const line=(l,v,cls='')=>'<div class="rl '+cls+'"><span>'+l+'</span><span class="num">'+eur(v)+'</span></div>';
-  const fl=Object.entries(k.flavors).map(([rid,x])=>({r:R(rid),...x})).filter(x=>x.r).sort((a,b)=>b.q-a.q); const flMax=fl.length?fl[0].q:1;
-  const custs=Object.entries(k.customers).map(([id,v])=>({c:C(id),v})).filter(x=>x.c).sort((a,b)=>b.v-a.v).slice(0,6);
-  const br=Object.entries(k.breakReasons).sort((a,b)=>b[1].cost-a[1].cost);
-  const has=k.tx>0||k.breaks>0;
-  return '<div class="head"><div><h1>Estatísticas</h1><p>As contas da Oh My Cookie: quanto entra, quanto custa e o que fica.</p></div></div>'+
-    '<div class="panel" style="margin-bottom:16px"><div class="row between"><div class="seg">'+PRESETS.map(([k2,l])=>'<button data-act="statsPreset" data-k="'+k2+'" aria-pressed="'+(st_.preset===k2)+'">'+l+'</button>').join('')+'</div>'+
+  const g = s_.gran==='auto' ? (days<=31?'dia':days<=120?'semana':'mes') : s_.gran;
+  const k=rangeStats(from,to,g); const p=rangeStats(addDays(from,-days),addDays(from,-1),g);
+  return {from,to,days,g,k,p,keys:bucketKeys(from,to,g)};
+}
+function flavorRows(k,p){
+  const rows=S.recipes.filter(r=>r.active || k.flavors[r.id]).map(r=>{ const f=k.flavors[r.id]||{q:0,rev:0,cost:0}; const pf=p.flavors[r.id]||{q:0}; return {r,q:f.q,rev:f.rev,cost:f.cost,profit:f.rev-f.cost,m:f.rev?(f.rev-f.cost)/f.rev:0,pq:pf.q}; });
+  const tot=rows.reduce((s,x)=>s+x.q,0)||1; rows.forEach(x=>x.share=x.q/tot); return rows;
+}
+function custRows(k){
+  const tot=Object.values(k.customers).reduce((s,c)=>s+c.rev,0)||1;
+  return Object.entries(k.customers).map(([id,c])=>({c:C(id),rev:c.rev,n:c.n,share:c.rev/tot,st:C(id)?custStats(C(id)):null})).filter(x=>x.c).sort((a,b)=>b.rev-a.rev);
+}
+function vEstatisticas(){
+  const s_=ui.stats; const X=statsCtx(); const {from,to,days,k,p}=X;
+  const head='<div class="head"><div><h1>Estatísticas</h1><p>As contas da Oh My Cookie: o que vende, quem compra, quanto custa e o que fica.</p></div></div>'+
+    '<div class="panel" style="margin-bottom:14px"><div class="row between"><div class="seg">'+PRESETS.map(([k2,l])=>'<button data-act="statsPreset" data-k="'+k2+'" aria-pressed="'+(s_.preset===k2)+'">'+l+'</button>').join('')+'</div>'+
       '<div class="row"><input type="date" data-srange="from" value="'+from+'" style="width:auto" aria-label="De"><span class="muted">até</span><input type="date" data-srange="to" value="'+to+'" style="width:auto" aria-label="Até"></div></div>'+
-      '<div class="small muted" style="margin-top:8px">'+fmtDate(from)+' – '+fmtDate(to)+' · '+days+' dias · comparado com os '+days+' dias anteriores</div></div>'+
-    '<div class="kpis">'+kpi('Faturação',eur(k.revenue),delta(k.revenue,p.revenue)||'&nbsp;')+kpi('Lucro líquido',eur(k.net),delta(k.net,p.net)||(k.revenue?'margem '+pct(k.net/k.revenue):'&nbsp;'),k.net<0?'neg':'')+
-      kpi('Margem',k.revenue?pct(k.net/k.revenue):'—','depois de todos os custos')+kpi('Vendas',k.tx,k.cookies+' cookies')+kpi('Ticket médio',eur(avg),'por venda')+'</div>'+
-    (!has ? '<div class="empty" style="margin-top:16px"><b>Sem vendas neste período</b>Escolhe outro intervalo de datas ou regista encomendas e feiras.</div>' :
-    '<div class="panel"><div class="row between"><h2>Evolução</h2><div class="row"><div class="legend-inline small"><span><span class="swatch" style="background:var(--bord)"></span>Online</span><span><span class="swatch" style="background:var(--must)"></span>Feiras</span><span><span class="swatch" style="background:var(--ok)"></span>Lucro (antes de custos fixos)</span></div>'+
-      '<div class="seg">'+[['auto','Auto'],['dia','Dia'],['semana','Semana'],['mes','Mês']].map(([k2,l])=>'<button data-act="statsGran" data-k="'+k2+'" aria-pressed="'+(st_.gran===k2)+'">'+l+'</button>').join('')+'</div></div></div>'+
-      '<div class="tw" style="margin-top:10px">'+evoChart(keys,k.buckets,g)+'</div></div>'+
+      '<div class="small muted" style="margin-top:8px">'+fmtDate(from)+' – '+fmtDate(to)+' · '+days+' dias · as setas comparam com os '+days+' dias anteriores</div></div>'+
+    '<div class="tabs" role="tablist">'+STABS.map(([k2,l])=>'<button role="tab" data-act="statsTab" data-k="'+k2+'" aria-selected="'+(s_.tab===k2)+'">'+l+'</button>').join('')+'</div>';
+  const fn={resumo:tResumo,sabores:tSabores,clientes:tClientes,custos:tCustos,metas:tMetas,feiras:tFeiras}[s_.tab]||tResumo;
+  return head+fn(X);
+}
+
+/* ---------- Resumo ---------- */
+function tResumo(X){
+  const {k,p,keys,g,from,to}=X; const avg=k.tx?k.revenue/k.tx:0;
+  const fr=flavorRows(k,p).filter(x=>x.r.active); const byQ=fr.slice().sort((a,b)=>b.q-a.q);
+  const top=byQ.slice(0,3), bottom=byQ.slice(-3).reverse(); const custs=custRows(k).slice(0,5);
+  const line=(l,v,cls='')=>'<div class="rl '+cls+'"><span>'+l+'</span><span class="num">'+eur(v)+'</span></div>';
+  const fl=x=>'<div class="li"><span class="swatch" style="background:'+esc(x.r.color)+'"></span><div class="grow t">'+esc(x.r.name)+'</div><b class="num">'+x.q+'</b>'+delta(x.q,x.pq)+'</div>';
+  return '<div class="kpis">'+kpi('Faturação',eur(k.revenue),delta(k.revenue,p.revenue))+kpi('Lucro líquido',eur(k.net),delta(k.net,p.net),k.net<0?'neg':'')+
+      kpi('Margem',k.revenue?pct(k.net/k.revenue):'—','depois de todos os custos')+kpi('Vendas',k.tx,k.cookies+' cookies')+kpi('Ticket médio',eur(avg),delta(avg,p.tx?p.revenue/p.tx:0))+'</div>'+
+    '<div class="grid g3" style="align-items:start;margin-bottom:16px">'+
+      panel('Mais vendidas',top.length&&top[0].q?'<div class="list">'+top.map(fl).join('')+'</div>':'<p class="muted">Sem vendas.</p>')+
+      panel('Menos vendidas',bottom.length?'<div class="list">'+bottom.map(fl).join('')+'</div>':'<p class="muted">Sem sabores ativos.</p>')+
+      panel('Quem compra mais',custs.length?'<div class="list">'+custs.map((x,i)=>'<div class="li" style="cursor:pointer" data-act="editCust" data-id="'+x.c.id+'"><span class="muted num" style="width:16px">'+(i+1)+'</span><div class="grow t">'+esc(x.c.name)+'</div><b class="num">'+eur(x.rev)+'</b></div>').join('')+'</div>':'<p class="muted">Sem encomendas online.</p>')+
+    '</div>'+
+    '<div class="panel"><div class="row between"><h2>Evolução</h2><div class="row"><div class="legend-inline small"><span><span class="swatch" style="background:var(--bord)"></span>Online</span><span><span class="swatch" style="background:var(--must)"></span>Feiras</span><span><span class="swatch" style="background:var(--ok)"></span>Lucro antes de custos fixos</span></div>'+
+      '<div class="seg">'+[['auto','Auto'],['dia','Dia'],['semana','Semana'],['mes','Mês']].map(([k2,l])=>'<button data-act="statsGran" data-k="'+k2+'" aria-pressed="'+(ui.stats.gran===k2)+'">'+l+'</button>').join('')+'</div></div></div>'+
+      '<div class="tw" style="margin-top:10px">'+barsChart(keys,keys.map(x=>bucketLabel(x,g)),[{name:'Online',color:'var(--bord)',values:keys.map(x=>(k.buckets[x]||{}).online||0)},{name:'Feiras',color:'var(--must)',values:keys.map(x=>(k.buckets[x]||{}).fair||0)}],{name:'Lucro',color:'var(--ok)',values:keys.map(x=>(k.buckets[x]||{}).profit||0)})+'</div></div>'+
     '<div class="grid g2" style="align-items:start;margin-top:16px">'+
       '<div><div class="receipt"><div class="rhead"><b>Contas do período</b><div class="small muted">'+fmtDate(from)+' – '+fmtDate(to)+'</div></div>'+
         line('Vendas online',k.online)+(k.shipCharged?line('Portes cobrados',k.shipCharged,'sub'):'')+line('Vendas em feiras',k.fair)+line('Total faturado',k.revenue,'tot')+
         line('Ingredientes e embalagem',k.goods+k.fairGoods,'minus')+line('Envios DPD',k.ship,'minus sub')+line('Custos das feiras',k.fairCosts,'minus sub')+line('Comissões de pagamento',k.fees,'minus sub')+line('Quebras',k.breaks,'minus sub')+line('Custos fixos (proporcionais)',k.fixed,'minus sub')+
         '<div class="rl net'+(k.net<0?' neg':'')+'"><small>Lucro líquido</small><span class="num">'+eur(k.net)+'</span></div></div></div>'+
-      '<div class="panel"><h2>Sabores</h2>'+(fl.length?'<div class="tw"><table><thead><tr><th>Sabor</th><th>Vendidas</th><th class="r">Faturação</th><th class="r">Margem</th></tr></thead><tbody>'+
-        fl.map(x=>'<tr><td style="white-space:nowrap"><span class="swatch" style="background:'+esc(x.r.color)+'"></span>'+esc(x.r.name)+'</td><td style="min-width:120px"><div class="row" style="flex-wrap:nowrap;gap:8px"><div class="margin-bar" style="flex:1"><i style="width:'+(x.q/flMax*100)+'%;background:'+esc(x.r.color)+'"></i></div><b class="num">'+x.q+'</b></div></td><td class="r num">'+eur(x.rev)+'</td><td class="r num">'+(x.rev?pct((x.rev-x.cost)/x.rev):'—')+'</td></tr>').join('')+
-        '</tbody></table></div><p class="small muted">Na caixa degustação, o preço é repartido igualmente pelos sabores.</p>':'<p class="muted">Sem cookies vendidas.</p>')+'</div>'+
-    '</div>'+
-    '<div class="grid g2" style="align-items:start;margin-top:16px">'+
-      '<div class="panel"><h2>Por canal</h2>'+splitBar([{l:'Instagram',v:k.channels.instagram.rev,c:'var(--bord)',sub:k.channels.instagram.n+' enc.'},{l:'WhatsApp',v:k.channels.whatsapp.rev,c:'#2F7A46',sub:k.channels.whatsapp.n+' enc.'},{l:'Outro',v:k.channels.outro.rev,c:'var(--muted)',sub:k.channels.outro.n+' enc.'},{l:'Feiras',v:k.channels.feira.rev,c:'var(--must)',sub:k.channels.feira.n+' vendas'}])+
-        '<h3 style="margin:18px 0 8px">Por método de pagamento</h3>'+splitBar(PAY.map(([id,l],i)=>({l,v:k.pay[id]||0,c:['#C9A24A','var(--bord)','var(--muted)','#2F7A46'][i]})))+'</div>'+
-      '<div class="panel"><h2>Feiras</h2>'+(k.fairs.length?'<div class="tw"><table><thead><tr><th>Feira</th><th class="r">Faturação</th><th class="r">Vendidas</th><th class="r">Lucro</th></tr></thead><tbody>'+
-        k.fairs.sort((a,b)=>b.f.date.localeCompare(a.f.date)).map(x=>'<tr style="cursor:pointer" data-act="openFairStats" data-id="'+x.f.id+'"><td><b>'+esc(x.f.name)+'</b><div class="small muted">'+fmtDate(x.f.date)+'</div></td><td class="r num">'+eur(x.rev)+'</td><td class="r num">'+x.sold+'/'+x.loaded+' <span class="muted">('+(x.loaded?pct(x.sold/x.loaded):'—')+')</span></td><td class="r num" style="color:'+(x.profit<0?'var(--bad)':'var(--ok)')+'"><b>'+eur(x.profit)+'</b></td></tr>').join('')+'</tbody></table></div>':'<p class="muted">Sem feiras neste período.</p>')+'</div>'+
-    '</div>'+
-    '<div class="grid g2" style="align-items:start;margin-top:16px">'+
-      '<div class="panel"><h2>Melhores clientes</h2>'+(custs.length?'<div class="list">'+custs.map((x,i)=>'<div class="li" style="cursor:pointer" data-act="editCust" data-id="'+x.c.id+'"><span class="muted num" style="width:18px">'+(i+1)+'</span><div class="grow t">'+esc(x.c.name)+'</div><b class="num">'+eur(x.v)+'</b></div>').join('')+'</div>':'<p class="muted">Sem encomendas online neste período.</p>')+'</div>'+
-      '<div class="panel"><h2>Quebras</h2>'+(br.length?'<div class="list">'+br.map(([r,x])=>'<div class="li"><div class="grow"><div class="t">'+esc(r)+'</div><div class="small muted">'+x.q+' cookies'+(x.fair?' · já incluído no custo das feiras':'')+'</div></div><b class="num">'+eur(x.cost)+'</b></div>').join('')+'</div>':'<p class="muted">Sem quebras neste período. 🍪</p>')+'</div>'+
-    '</div>');
+      '<div class="stack">'+panel('Por canal',splitBar(['instagram','whatsapp','outro','feira'].map(c=>({l:CH_NAME[c],v:k.channels[c].rev,c:CH_COL[c],sub:k.channels[c].n+(c==='feira'?' vendas':' enc.')}))))+
+        panel('Por método de pagamento',splitBar(PAY.map(([id,l],i)=>({l,v:k.pay[id]||0,c:['#C9A24A','var(--bord)','var(--muted)','#2F7A46'][i]}))))+'</div>'+
+    '</div>';
+}
+
+/* ---------- Sabores ---------- */
+function tSabores(X){
+  const {k,p,keys,g}=X; const rows=flavorRows(k,p);
+  const sort=ui.stats.sort||'qty';
+  rows.sort((a,b)=> sort==='profit'?b.profit-a.profit : sort==='margin'?b.m-a.m : b.q-a.q);
+  const byQ=rows.filter(x=>x.r.active).slice().sort((a,b)=>b.q-a.q); const best=byQ[0], worst=byQ[byQ.length-1];
+  const maxQ=Math.max(1,...rows.map(x=>x.q)), maxP=Math.max(1,...rows.map(x=>x.profit));
+  const table='<div class="row between" style="margin-bottom:8px"><span class="small muted">Ordenar por</span><div class="seg">'+[['qty','Vendidas'],['profit','Lucro €'],['margin','Margem %']].map(([k2,l])=>'<button data-act="statsSort" data-k="'+k2+'" aria-pressed="'+(sort===k2)+'">'+l+'</button>').join('')+'</div></div>'+
+    '<div class="tw"><table><thead><tr><th>Sabor</th><th>Vendidas</th><th class="r">vs. antes</th><th class="r">Faturação</th><th>Lucro</th><th class="r">Margem</th><th class="r">% do total</th></tr></thead><tbody>'+
+    rows.map(x=>'<tr><td style="white-space:nowrap"><span class="swatch" style="background:'+esc(x.r.color)+'"></span><b>'+esc(x.r.name)+'</b>'+(best&&x===best&&x.q?' <span class="tag ok">mais vendida</span>':'')+(worst&&x===worst&&byQ.length>1?' <span class="tag bad">menos vendida</span>':'')+(x.r.seasonal?' <span class="tag bord">sazonal</span>':'')+'</td>'+
+      '<td style="min-width:130px"><div class="row" style="flex-wrap:nowrap;gap:8px">'+bar(x.q,maxQ,esc(x.r.color))+'<b class="num">'+x.q+'</b></div></td><td class="r">'+(delta(x.q,x.pq)||'<span class="muted small">—</span>')+'</td>'+
+      '<td class="r num">'+eur(x.rev)+'</td><td style="min-width:130px"><div class="row" style="flex-wrap:nowrap;gap:8px">'+bar(x.profit,maxP,'var(--ok)')+'<b class="num">'+eur(x.profit)+'</b></div></td><td class="r num">'+(x.rev?pct(x.m):'—')+'</td><td class="r num">'+pct(x.share)+'</td></tr>').join('')+
+    '</tbody></table></div>'+note('Na caixa degustação, o preço é repartido igualmente pelos sabores que leva.');
+  const sold=rows.filter(x=>x.q>0);
+  const matrix=sold.length>=2?matrixChart(sold.map(x=>({name:x.r.name,color:x.r.color,q:x.q,m:x.m})))+note('As linhas tracejadas são a mediana. <b>Estrelas</b>: vendem muito e dão margem. <b>Nicho rentável</b>: margem boa, pouco volume (vale divulgar). <b>Popular, margem baixa</b>: rever preço ou custo. <b>A rever</b>: candidatas a sair do menu.'):'<p class="muted">Precisa de pelo menos 2 sabores vendidos no período.</p>';
+  const top=sold.slice().sort((a,b)=>b.q-a.q);
+  const evo=top.length?linesChart(keys,keys.map(x=>bucketLabel(x,g)),top.map(x=>({name:x.r.name,color:x.r.color,values:keys.map(b=>(k.fb[b]||{})[x.r.id]||0)})))+'<div class="legend-inline small" style="margin-top:8px">'+top.map(x=>'<span><span class="swatch" style="background:'+esc(x.r.color)+'"></span>'+esc(x.r.name)+'</span>').join('')+'</div>':'<p class="muted">Sem vendas no período.</p>';
+  const seas=rows.filter(x=>x.r.seasonal), perm=rows.filter(x=>!x.r.seasonal);
+  const sRev=seas.reduce((s,x)=>s+x.rev,0), pRev=perm.reduce((s,x)=>s+x.rev,0);
+  const seasPanel = seas.length ? splitBar([{l:'Permanentes',v:pRev,c:'var(--bord)',sub:perm.reduce((s,x)=>s+x.q,0)+' cookies'},{l:'Sazonais',v:sRev,c:'var(--must)',sub:seas.reduce((s,x)=>s+x.q,0)+' cookies'}])+
+      note('Se a faturação total sobe nos meses com sazonais, estão a trazer vendas novas; se fica igual, estão só a substituir os outros sabores. Compara os períodos com e sem sazonais.')
+    : '<p class="muted">Ainda não tens sabores marcados como sazonais.</p>';
+  // caixa degustação
+  const first=firstOrderMap(); const boxBuyers=new Set(); const boxDate={};
+  for (const o of S.orders){ if(o.status==='cancelada'||!o.customerId) continue; if(o.lines.some(l=>l.type==='box')){ const d=orderDate(o); if(!boxDate[o.customerId]||d<boxDate[o.customerId]) boxDate[o.customerId]=d; boxBuyers.add(o.customerId); } }
+  let back=0; for (const cid of boxBuyers){ if (S.orders.some(o=>o.customerId===cid && o.status!=='cancelada' && orderDate(o)>boxDate[cid])) back++; }
+  const boxPanel = '<div class="grid g3 num" style="gap:10px"><div><div class="small muted">Caixas vendidas</div><b style="font-size:22px">'+k.boxQty+'</b></div><div><div class="small muted">% da faturação</div><b style="font-size:22px">'+(k.revenue?pct(k.boxRev/k.revenue):'—')+'</b></div><div><div class="small muted">Voltaram a comprar</div><b style="font-size:22px">'+(boxBuyers.size?pct(back/boxBuyers.size):'—')+'</b></div></div>'+
+    note(boxBuyers.size? back+' de '+boxBuyers.size+' clientes que compraram uma caixa fizeram depois outra encomenda (desde sempre).':'Ainda ninguém comprou uma caixa degustação online.');
+  return panel('Ranking de sabores',table)+
+    '<div style="margin-top:16px">'+panel('Matriz volume × margem',matrix)+'</div>'+
+    '<div style="margin-top:16px">'+panel('Evolução de cada sabor',evo)+'</div>'+
+    '<div class="grid g2" style="align-items:start;margin-top:16px">'+panel('Sazonais vs. permanentes',seasPanel)+panel('Caixa degustação',boxPanel)+'</div>';
+}
+
+/* ---------- Clientes ---------- */
+function tClientes(X){
+  const {k,keys,g}=X; const rows=custRows(k); const maxR=rows.length?rows[0].rev:1;
+  const table = rows.length ? '<div class="tw"><table><thead><tr><th>#</th><th>Cliente</th><th>Gasto no período</th><th class="r">Encomendas</th><th class="r">Ticket médio</th><th class="r">% do total</th><th>Favorito</th><th>Última</th></tr></thead><tbody>'+
+    rows.slice(0,25).map((x,i)=>'<tr style="cursor:pointer" data-act="editCust" data-id="'+x.c.id+'"><td class="muted num">'+(i+1)+'</td><td><b>'+esc(x.c.name)+'</b>'+(x.st.n>1?' <span class="tag ok">recorrente</span>':'')+'</td><td style="min-width:150px"><div class="row" style="flex-wrap:nowrap;gap:8px">'+bar(x.rev,maxR)+'<b class="num">'+eur(x.rev)+'</b></div></td><td class="r num">'+x.n+'</td><td class="r num">'+eur(x.rev/x.n)+'</td><td class="r num">'+pct(x.share)+'</td><td>'+esc(x.st.fav||'—')+'</td><td class="small">'+(x.st.last?fmtDate(x.st.last.slice(0,10)):'—')+'</td></tr>').join('')+'</tbody></table></div>'+
+    (rows.length>=5?note('Os 5 primeiros valem '+pct(rows.slice(0,5).reduce((s,x)=>s+x.share,0))+' da faturação online do período.'):'')
+    : '<p class="muted">Sem encomendas online no período.</p>';
+  // novos vs recorrentes
+  const nr='<div class="grid g2 num" style="gap:10px;margin-bottom:10px"><div><div class="small muted">Clientes novos</div><b style="font-size:22px">'+k.newCust.size+'</b><div class="small muted">'+eur(k.newRev)+'</div></div><div><div class="small muted">Clientes que voltaram</div><b style="font-size:22px">'+k.retCust.size+'</b><div class="small muted">'+eur(k.retRev)+'</div></div></div>'+
+    (k.newRev+k.retRev? barsChart(keys,keys.map(x=>bucketLabel(x,g)),[{name:'Recorrentes',color:'var(--bord)',values:keys.map(x=>(k.buckets[x]||{}).retRev||0)},{name:'Novos',color:'var(--must)',values:keys.map(x=>(k.buckets[x]||{}).newRev||0)}],null,null,460):'')+
+    '<div class="legend-inline small" style="margin-top:6px"><span><span class="swatch" style="background:var(--bord)"></span>Recorrentes</span><span><span class="swatch" style="background:var(--must)"></span>Novos</span></div>';
+  // adormecidos
+  const dd=n(S.settings.dormantDays)||60; const t=today();
+  const dorm=S.customers.map(c=>({c,s:custStats(c)})).filter(x=>x.s.n>0 && x.s.last && daysBetween(x.s.last.slice(0,10),t)-1>dd).sort((a,b)=>b.s.spent-a.s.spent);
+  const dormP='<div class="row" style="margin-bottom:10px"><label class="f" style="flex-direction:row;align-items:center;gap:8px">Sem comprar há mais de<input inputmode="numeric" data-set="dormantDays" value="'+dd+'" style="width:70px">dias</label></div>'+
+    (dorm.length?'<div class="list">'+dorm.slice(0,15).map(x=>'<div class="li" style="cursor:pointer" data-act="editCust" data-id="'+x.c.id+'"><div class="grow"><div class="t">'+esc(x.c.name)+'</div><div class="small muted">'+(x.c.instagram?'@'+esc(x.c.instagram)+' · ':'')+(x.c.phone?esc(x.c.phone)+' · ':'')+'há '+(daysBetween(x.s.last.slice(0,10),t)-1)+' dias · gostava de '+esc(x.s.fav||'—')+'</div></div><b class="num">'+eur(x.s.spent)+'</b></div>').join('')+'</div>':'<p class="muted">Ninguém adormecido. 🎉</p>');
+  // LTV
+  const all=S.customers.map(c=>custStats(c)).filter(s=>s.n>0);
+  const gaps=[]; for (const c of S.customers){ const ds=S.orders.filter(o=>o.customerId===c.id&&o.status!=='cancelada').map(orderDate).filter(Boolean).sort(); for(let i=1;i<ds.length;i++) gaps.push(daysBetween(ds[i-1],ds[i])-1); }
+  const rep=all.filter(s=>s.n>1).length;
+  const ltv='<div class="grid g2 num" style="gap:14px"><div><div class="small muted">Gasto médio por cliente</div><b style="font-size:22px">'+eur(all.length?all.reduce((s,x)=>s+x.spent,0)/all.length:0)+'</b></div>'+
+    '<div><div class="small muted">Encomendas por cliente</div><b style="font-size:22px">'+fmtN(all.length?all.reduce((s,x)=>s+x.n,0)/all.length:0,1)+'</b></div>'+
+    '<div><div class="small muted">Taxa de recompra</div><b style="font-size:22px">'+(all.length?pct(rep/all.length):'—')+'</b></div>'+
+    '<div><div class="small muted">Volta ao fim de</div><b style="font-size:22px">'+(gaps.length?Math.round(gaps.reduce((a,b)=>a+b,0)/gaps.length)+' dias':'—')+'</b></div></div>'+note('Desde sempre, com todos os clientes com encomendas.');
+  // localidades
+  const cities=Object.entries(k.cities).sort((a,b)=>b[1]-a[1]); const maxC=cities.length?cities[0][1]:1;
+  const cityP=cities.length?'<div class="list">'+cities.slice(0,12).map(([c,v])=>'<div class="li"><span class="grow t" style="min-width:110px">'+esc(c)+'</span>'+bar(v,maxC,'var(--bord)')+'<b class="num" style="min-width:80px;text-align:right">'+eur(v)+'</b></div>').join('')+'</div>'+note('Baseado na localidade da ficha de cada cliente.'):'<p class="muted">Sem encomendas online no período.</p>';
+  // canais
+  const chRow=c=>{ const x=k.channels[c]; const custs=[...x.cust]; const rc=custs.filter(id=>(custStats(C(id)||{id}).n||0)>1).length; return '<tr><td><span class="swatch" style="background:'+CH_COL[c]+'"></span>'+CH_NAME[c]+'</td><td class="r num">'+x.n+'</td><td class="r num">'+eur(x.rev)+'</td><td class="r num">'+(x.n?eur(x.rev/x.n):'—')+'</td><td class="r num">'+custs.length+'</td><td class="r num">'+(custs.length?pct(rc/custs.length):'—')+'</td></tr>'; };
+  const chP='<div class="tw"><table><thead><tr><th>Canal</th><th class="r">Encomendas</th><th class="r">Faturação</th><th class="r">Ticket médio</th><th class="r">Clientes</th><th class="r">Recorrentes</th></tr></thead><tbody>'+['instagram','whatsapp','outro'].map(chRow).join('')+'</tbody></table></div>';
+  return panel('Quem compra mais',table)+
+    '<div class="grid g2" style="align-items:start;margin-top:16px">'+panel('Novos vs. recorrentes',nr)+panel('Clientes adormecidos',dormP)+'</div>'+
+    '<div class="grid g2" style="align-items:start;margin-top:16px">'+panel('Valor de um cliente',ltv)+panel('Por localidade',cityP)+'</div>'+
+    '<div style="margin-top:16px">'+panel('Instagram vs. WhatsApp',chP)+'</div>';
+}
+
+/* ---------- Custos e preços ---------- */
+function ppuAt(ing,d){ const ps=(ing.purchases||[]).filter(x=>x.qty>0).slice().sort((a,b)=>(a.date||'').localeCompare(b.date||'')); if(!ps.length) return null; let p=ps[0]; for(const x of ps) if((x.date||'')<=d) p=x; return p.price/p.qty; }
+function versionAt(r,d){ let v=r.versions[0]; for(const x of r.versions) if((x.date||'')<=d) v=x; return v; }
+function costAt(r,d){ const v=versionAt(r,d); const y=Math.max(n(v.yield)||1,1e-4); let t=0;
+  for(const it of v.items||[]){ const ing=I(it.ingId); const pp=ing&&ppuAt(ing,d); if(pp!=null) t+=pp*n(it.qty); } t/=y;
+  for(const it of v.packaging||[]){ const ing=I(it.ingId); const pp=ing&&ppuAt(ing,d); if(pp!=null) t+=pp*n(it.qty); } return t; }
+function lowMargin(){ const lim=(n(S.settings.marginAlert)||0)/100; return activeRecipes().filter(r=>n(r.price)>0 && (cur(r).items||[]).length && (n(r.price)-costOf(r).total)/n(r.price)<lim); }
+function tCustos(X){
+  const {k,from,to}=X; const rows=flavorRows(k,X.p);
+  // 11 evolução do custo por cookie (por mês, até 12 pontos)
+  let months=[]; let m=shiftMonth(to.slice(0,7),-11); if(m<from.slice(0,7)) m=from.slice(0,7); while(m<=to.slice(0,7)&&months.length<24){ months.push(m); m=shiftMonth(m,1); }
+  if (months.length<2) months=[shiftMonth(to.slice(0,7),-1),to.slice(0,7)];
+  const lim=n(S.settings.marginAlert)||0;
+  const costRows=activeRecipes().filter(r=>(cur(r).items||[]).length).map(r=>{ const vals=months.map(mm=>costAt(r,monthEnd(mm))); vals[vals.length-1]=costOf(r).total; const c0=vals[0], c1=vals[vals.length-1]; const price=n(r.price); const mg=price?(price-c1)/price:null; return {r,vals,c0,c1,ch:c0?(c1-c0)/c0:0,mg}; });
+  const costP = costRows.length ? '<div class="row" style="margin-bottom:10px"><label class="f" style="flex-direction:row;align-items:center;gap:8px">Avisar quando a margem descer abaixo de<input inputmode="numeric" data-set="marginAlert" value="'+lim+'" style="width:64px">%</label></div>'+
+    '<div class="tw"><table><thead><tr><th>Sabor</th><th>Tendência</th><th class="r">Custo em '+esc(bucketLabel(months[0],'mes'))+'</th><th class="r">Custo hoje</th><th class="r">Variação</th><th class="r">Margem atual</th></tr></thead><tbody>'+
+    costRows.map(x=>'<tr><td><span class="swatch" style="background:'+esc(x.r.color)+'"></span><b>'+esc(x.r.name)+'</b></td><td>'+sparkline(x.vals,x.r.color)+'</td><td class="r num">'+eur(x.c0)+'</td><td class="r num"><b>'+eur(x.c1)+'</b></td><td class="r">'+(Math.abs(x.ch)>0.0005?'<span class="tag '+(x.ch>0?'bad':'ok')+'">'+(x.ch>0?'+':'−')+pct(Math.abs(x.ch))+'</span>':'<span class="muted small">igual</span>')+'</td><td class="r">'+(x.mg==null?'<span class="tag warn">sem preço</span>':'<span class="tag '+(x.mg*100<lim?'bad':'ok')+'">'+pct(x.mg)+'</span>')+'</td></tr>').join('')+'</tbody></table></div>'+
+    note('Usa o preço de cada ingrediente e a versão da receita em vigor em cada mês.')
+    : '<p class="muted">Preenche as receitas para acompanhar o custo.</p>';
+  // 12 ingredientes que mais pesam
+  const ingSpend={}; for (const x of rows){ if(!x.q) continue; const v=cur(x.r); const y=Math.max(n(v.yield)||1,1e-4);
+    for (const it of v.items||[]){ const ing=I(it.ingId); const pp=ing&&ppu(ing); if(pp!=null) ingSpend[ing.id]=(ingSpend[ing.id]||0)+pp*n(it.qty)/y*x.q; }
+    for (const it of v.packaging||[]){ const ing=I(it.ingId); const pp=ing&&ppu(ing); if(pp!=null) ingSpend[ing.id]=(ingSpend[ing.id]||0)+pp*n(it.qty)*x.q; } }
+  const ings=Object.entries(ingSpend).sort((a,b)=>b[1]-a[1]); const ingTot=ings.reduce((s,x)=>s+x[1],0);
+  const pal=['var(--bord)','#C9A24A','#2F7A46','#A0672F','#6B3A22'];
+  const ingP = ings.length ? splitBar([...ings.slice(0,5).map(([id,v],i)=>({l:I(id).name,v,c:pal[i]})),...(ings.length>5?[{l:'Restantes',v:ings.slice(5).reduce((s,x)=>s+x[1],0),c:'var(--line)'}]:[])])+
+    note('Os 5 primeiros valem '+pct(ings.slice(0,5).reduce((s,x)=>s+x[1],0)/(ingTot||1))+' do custo das cookies vendidas. É aí que vale a pena procurar melhor preço.')
+    : '<p class="muted">Sem cookies vendidas com receita preenchida.</p>';
+  // 13 simulador
+  const sel=activeRecipes().filter(r=>n(r.price)>0);
+  const sim = sel.length ? '<div class="fields"><label class="f">Sabor<select id="sim_r" data-sim="1">'+sel.map(r=>'<option value="'+r.id+'">'+esc(r.name)+'</option>').join('')+'</select></label><label class="f">Novo preço (€)<input id="sim_p" data-sim="1" inputmode="decimal" placeholder="ex.: 3,80"></label><label class="f">Cookies por período<input id="sim_q" data-sim="1" inputmode="numeric" placeholder="as do período"></label></div><div id="sim_out" style="margin-top:12px"></div>'+
+    note('Assume que vendes a mesma quantidade. Na prática, uma subida grande pode baixar um pouco as vendas.')
+    : '<p class="muted">Define preços de venda nas receitas.</p>';
+  // 14 portes
+  const res=k.shipCharged-k.ship;
+  const shipP='<div class="grid g3 num" style="gap:10px"><div><div class="small muted">Envios</div><b style="font-size:22px">'+k.shipN+'</b></div><div><div class="small muted">Cobrado − pago</div><b style="font-size:22px">'+eur(k.shipCharged)+' − '+eur(k.ship)+'</b></div><div><div class="small muted">Resultado</div><b style="font-size:22px;color:'+(res<-0.005?'var(--bad)':res>0.005?'var(--ok)':'inherit')+'">'+eur(res)+'</b></div></div>'+
+    note(res<-0.005?'Os portes estão a dar prejuízo: considera ajustar o valor cobrado.':res>0.005?'Os portes estão a dar algum lucro.':'Os portes estão a empatar.');
+  // 15 quebras
+  const prodTot=Object.values(k.produced).reduce((a,b)=>a+b,0), brTot=Object.values(k.breakQty).reduce((a,b)=>a+b,0);
+  const brRows=activeRecipes().map(r=>({r,pr:k.produced[r.id]||0,br:k.breakQty[r.id]||0})).filter(x=>x.pr||x.br).sort((a,b)=>(b.br/(b.pr||1))-(a.br/(a.pr||1)));
+  const reasons=Object.entries(k.breakReasons).sort((a,b)=>b[1].cost-a[1].cost);
+  const brP='<div class="grid g2 num" style="gap:10px;margin-bottom:10px"><div><div class="small muted">Taxa de quebra</div><b style="font-size:22px">'+(prodTot?pct(brTot/prodTot):'—')+'</b><div class="small muted">'+brTot+' de '+prodTot+' produzidas</div></div><div><div class="small muted">Custo perdido</div><b style="font-size:22px">'+eur(k.breaks)+'</b></div></div>'+
+    (brRows.length?'<div class="tw"><table><thead><tr><th>Sabor</th><th class="r">Produzidas</th><th class="r">Quebras</th><th class="r">Taxa</th></tr></thead><tbody>'+brRows.map(x=>'<tr><td><span class="swatch" style="background:'+esc(x.r.color)+'"></span>'+esc(x.r.name)+'</td><td class="r num">'+x.pr+'</td><td class="r num">'+x.br+'</td><td class="r num">'+(x.pr?pct(x.br/x.pr):'—')+'</td></tr>').join('')+'</tbody></table></div>':'')+
+    (reasons.length?'<h3 style="margin:14px 0 6px">Por motivo</h3><div class="list">'+reasons.map(([r,x])=>'<div class="li"><div class="grow"><div class="t">'+esc(r)+'</div><div class="small muted">'+x.q+' cookies'+(x.fair?' · já incluído no custo das feiras':'')+'</div></div><b class="num">'+eur(x.cost)+'</b></div>').join('')+'</div>':'<p class="muted">Sem quebras no período. 🍪</p>');
+  return panel('Custo por cookie ao longo do tempo',costP)+
+    '<div class="grid g2" style="align-items:start;margin-top:16px">'+panel('Ingredientes que mais pesam',ingP)+panel('Simulador de preço',sim)+'</div>'+
+    '<div class="grid g2" style="align-items:start;margin-top:16px">'+panel('Portes DPD',shipP)+panel('Quebras',brP)+'</div>';
+}
+function simUpdate(){
+  const out=document.getElementById('sim_out'); if(!out) return;
+  const r=R(document.getElementById('sim_r').value); if(!r) return;
+  const X=statsCtx(); const f=X.k.flavors[r.id]||{q:0};
+  const qIn=document.getElementById('sim_q').value; const q = qIn!=='' ? Math.max(0,Math.round(n(qIn))) : f.q;
+  const np=n(document.getElementById('sim_p').value); const c=costOf(r).total; const op=n(r.price);
+  if (!q){ out.innerHTML='<p class="muted">Sem vendas deste sabor no período. Escreve uma quantidade para simular.</p>'; return; }
+  if (!(np>0)){ out.innerHTML='<p class="muted">Com '+q+' cookies a '+eur(op)+': lucro de <b>'+eur((op-c)*q)+'</b> (margem '+pct((op-c)/op)+'). Escreve um novo preço para comparar.</p>'; return; }
+  const a=(op-c)*q, b=(np-c)*q;
+  out.innerHTML='<div class="grid g3 num" style="gap:10px"><div><div class="small muted">Hoje · '+eur(op)+'</div><b style="font-size:20px">'+eur(a)+'</b><div class="small muted">margem '+pct((op-c)/op)+'</div></div><div><div class="small muted">Com '+eur(np)+'</div><b style="font-size:20px">'+eur(b)+'</b><div class="small muted">margem '+pct((np-c)/np)+'</div></div><div><div class="small muted">Diferença em '+q+' cookies</div><b style="font-size:20px;color:'+(b>=a?'var(--ok)':'var(--bad)')+'">'+(b>=a?'+':'')+eur(b-a)+'</b></div></div>'+
+    (np>op?'<p class="small muted" style="margin:8px 0 0">Mesmo que vendas menos, compensa enquanto venderes mais de <b>'+Math.ceil(a/(np-c))+'</b> cookies ('+pct(Math.ceil(a/(np-c))/q)+' do volume atual).</p>':'');
+}
+
+/* ---------- Metas e previsões ---------- */
+function tMetas(X){
+  const t=today(), m=t.slice(0,7), ms=m+'-01', me=monthEnd(m);
+  const dim=daysBetween(ms,me), el=daysBetween(ms,t);
+  const done=rangeStats(ms,t,'dia'); const full=rangeStats(ms,me,'dia');
+  const sched=full.revenue-done.revenue; // encomendas já marcadas para o resto do mês
+  const fixedM=S.fixedCosts.reduce((s,x)=>s+n(x.monthly),0);
+  const projRev=done.revenue/el*dim; const rate=done.revenue?(done.net+done.fixed)/done.revenue:0; // margem antes de fixos
+  const projNet=projRev*rate-fixedM;
+  // 16 break-even
+  const L=rangeStats(shiftMonth(m,-2)+'-01',t,'mes'); const fl=Object.values(L.flavors); const q=fl.reduce((s,x)=>s+x.q,0);
+  const unit=q?(fl.reduce((s,x)=>s+x.rev-x.cost,0))/q:0;
+  const be=unit>0?Math.ceil(fixedM/unit):null;
+  const beP = fixedM ? '<div class="grid g3 num" style="gap:10px"><div><div class="small muted">Custos fixos por mês</div><b style="font-size:22px">'+eur(fixedM)+'</b></div><div><div class="small muted">Ganhas por cookie</div><b style="font-size:22px">'+(unit?eur(unit):'—')+'</b></div><div><div class="small muted">Cookies por mês para cobrir</div><b style="font-size:22px;color:var(--bord)">'+(be??'—')+'</b></div></div>'+
+    (be?'<div style="margin-top:12px"><div class="row between small"><span>Este mês: '+done.cookies+' de '+be+'</span><b>'+pct(Math.min(1,done.cookies/be))+'</b></div><div class="pbar'+(done.cookies>=be?' done':'')+'"><i style="width:'+Math.min(100,done.cookies/be*100)+'%"></i></div></div>':'')+
+    note('“Ganhas por cookie” = preço menos ingredientes e embalagem, em média nos últimos 3 meses.')
+    : '<p class="muted">Adiciona os custos fixos mensais em Definições para ver o break-even.</p>';
+  // 17 objetivos
+  const gR=n(S.settings.goalRevenue), gP=n(S.settings.goalProfit);
+  const prog=(l,v,goal)=>'<div style="margin-top:12px"><div class="row between small"><span>'+l+': <b>'+eur(v)+'</b>'+(goal?' de '+eur(goal):'')+'</span>'+(goal?'<b>'+pct(Math.max(0,v/goal))+'</b>':'')+'</div>'+(goal?'<div class="pbar'+(v>=goal?' done':'')+'"><i style="width:'+Math.max(0,Math.min(100,v/goal*100))+'%"></i></div>':'')+'</div>';
+  const goalP='<div class="fields"><label class="f">Meta de faturação mensal (€)<input inputmode="decimal" data-set="goalRevenue" value="'+(gR||'')+'" placeholder="0"></label><label class="f">Meta de lucro mensal (€)<input inputmode="decimal" data-set="goalProfit" value="'+(gP||'')+'" placeholder="0"></label></div>'+
+    prog('Faturado em '+monthLabel(m).toLowerCase(),done.revenue,gR)+prog('Lucro até agora',done.net,gP);
+  // 18 previsão
+  const fcP='<div class="grid g3 num" style="gap:10px"><div><div class="small muted">Até hoje ('+el+' de '+dim+' dias)</div><b style="font-size:22px">'+eur(done.revenue)+'</b></div><div><div class="small muted">Já agendado</div><b style="font-size:22px">'+eur(Math.max(0,sched))+'</b><div class="small muted">encomendas do resto do mês</div></div><div><div class="small muted">Previsão de fecho</div><b style="font-size:22px;color:var(--bord)">'+eur(Math.max(projRev,done.revenue+Math.max(0,sched)))+'</b></div></div>'+
+    '<p class="small" style="margin:10px 0 0">Lucro líquido previsto: <b style="color:'+(projNet<0?'var(--bad)':'var(--ok)')+'">'+eur(projNet)+'</b>'+(gR?' · meta de faturação: '+(projRev>=gR?'<span class="tag ok">no caminho certo</span>':'<span class="tag bad">faltam '+eur(gR-projRev)+'</span>'):'')+'</p>'+
+    note('Projeção ao ritmo dos primeiros '+el+' dias do mês. Fica mais fiável a partir da segunda semana.');
+  // 19 pagamentos em atraso
+  const unpaid=S.orders.filter(o=>!o.paid && o.status!=='cancelada').map(o=>({o,age:Math.max(0,daysBetween(orderDate(o)||t,t)-1)}));
+  const bk=[['Até 7 dias',x=>x.age<=7,'var(--must)'],['7 a 30 dias',x=>x.age>7&&x.age<=30,'#C47A3A'],['Mais de 30 dias',x=>x.age>30,'var(--bad)']];
+  const payP = unpaid.length ? splitBar(bk.map(([l,f,c])=>({l,v:unpaid.filter(f).reduce((s,x)=>s+orderTotal(x.o),0),c,sub:unpaid.filter(f).length+' enc.'})))+
+    '<div class="list" style="margin-top:10px">'+unpaid.sort((a,b)=>b.age-a.age).slice(0,12).map(x=>'<div class="li" style="cursor:pointer" data-act="editOrder" data-id="'+x.o.id+'"><div class="grow"><div class="t">#'+x.o.number+' · '+esc(C(x.o.customerId)?.name||'—')+'</div><div class="small muted">há '+x.age+' dias</div></div><b class="num">'+eur(orderTotal(x.o))+'</b></div>').join('')+'</div>'
+    : '<p class="muted">Tudo pago. 🎉</p>';
+  return '<div class="grid g2" style="align-items:start">'+panel('Objetivos de '+monthLabel(m).toLowerCase(),goalP)+panel('Previsão do mês',fcP)+'</div>'+
+    '<div class="grid g2" style="align-items:start;margin-top:16px">'+panel('Break-even mensal',beP)+panel('Pagamentos por receber',payP)+'</div>'+
+    note('Este separador olha sempre para o mês atual, independentemente do período escolhido em cima.');
+}
+
+/* ---------- Feiras ---------- */
+function fairRec(){ // recomendação com base nas feiras fechadas
+  const past=S.fairs.filter(f=>f.status==='fechada').sort((a,b)=>(b.date||'').localeCompare(a.date||'')).slice(0,6);
+  return {past, rows:activeRecipes().map(r=>{ const fs=past.filter(f=>f.loaded[r.id]>0); if(!fs.length) return {r,n:0};
+    const L=fs.reduce((s,f)=>s+f.loaded[r.id],0), V=fs.reduce((s,f)=>s+(fairSoldMap(f)[r.id]||0),0); const st=L?V/L:0; const avgV=V/fs.length;
+    const sug=Math.max(1,Math.ceil(avgV*(st>=0.95?1.25:st>=0.8?1.1:1.0)));
+    return {r,n:fs.length,avgL:L/fs.length,avgV,st,sug}; })};
+}
+function fairHours(f){ const ts=f.sales.map(s=>new Date(s.time).getTime()).sort((a,b)=>a-b); const a=f.openedAt?new Date(f.openedAt).getTime():ts[0], b=f.closedAt?new Date(f.closedAt).getTime():ts[ts.length-1]; return a&&b&&b>a?Math.max(1,(b-a)/3600000):null; }
+function tFeiras(X){
+  const {k}=X;
+  const rows=k.fairs.slice().sort((a,b)=>b.profit-a.profit);
+  const tbl = rows.length ? '<div class="tw"><table><thead><tr><th>Feira</th><th class="r">Faturação</th><th class="r">Lucro</th><th class="r">Retorno</th><th class="r">Lucro/hora</th><th class="r">Escoamento</th></tr></thead><tbody>'+
+    rows.map(x=>{ const h=fairHours(x.f); return '<tr style="cursor:pointer" data-act="openFairStats" data-id="'+x.f.id+'"><td><b>'+esc(x.f.name)+'</b><div class="small muted">'+fmtDate(x.f.date)+(x.f.location?' · '+esc(x.f.location):'')+'</div></td><td class="r num">'+eur(x.rev)+'</td><td class="r num" style="color:'+(x.profit<0?'var(--bad)':'var(--ok)')+'"><b>'+eur(x.profit)+'</b></td><td class="r num">'+(x.fx?pct(x.profit/x.fx):'—')+'</td><td class="r num">'+(h?eur(x.profit/h):'—')+'</td><td class="r num">'+x.sold+'/'+x.loaded+' <span class="muted">('+(x.loaded?pct(x.sold/x.loaded):'—')+')</span></td></tr>'; }).join('')+'</tbody></table></div>'+
+    note('<b>Retorno</b> = lucro a dividir pelos custos fixos da feira (100% significa que ganhaste o dobro do que gastaste para ir). <b>Lucro/hora</b> conta do carregar da caixa ao fecho.')
+    : '<p class="muted">Sem feiras no período.</p>';
+  const R_=fairRec(); const plan=S.fairs.filter(f=>f.status==='plano');
+  const recP = R_.past.length ? '<div class="tw"><table><thead><tr><th>Sabor</th><th class="r">Levaste (média)</th><th class="r">Vendeste (média)</th><th class="r">Escoamento</th><th class="r">Sugestão</th></tr></thead><tbody>'+
+    R_.rows.map(x=>'<tr><td><span class="swatch" style="background:'+esc(x.r.color)+'"></span>'+esc(x.r.name)+'</td>'+(x.n?'<td class="r num">'+fmtN(x.avgL,0)+'</td><td class="r num">'+fmtN(x.avgV,0)+'</td><td class="r"><span class="tag '+(x.st>=0.95?'ok':x.st<0.6?'bad':'')+'">'+pct(x.st)+(x.st>=0.95?' esgotou':'')+'</span></td><td class="r num"><b>'+x.sug+'</b></td>':'<td colspan="4" class="r small muted">ainda não foi a feiras</td>')+'</tr>').join('')+'</tbody></table></div>'+
+    note('Com base nas últimas '+R_.past.length+' feiras fechadas. Se um sabor esgotou, a sugestão leva mais 25%; se escoou mais de 80%, mais 10%.')+
+    (plan.length?'<div class="row" style="margin-top:12px">'+plan.map(f=>'<button class="btn yel" data-act="applyRec" data-id="'+f.id+'">Usar em “'+esc(f.name)+'”</button>').join('')+'</div>':'')
+    : '<p class="muted">Fecha pelo menos uma feira para receber sugestões de quantidades.</p>';
+  const hrs=Object.keys(k.hours).map(Number).sort((a,b)=>a-b);
+  const hrP = hrs.length ? (()=>{ const a=hrs[0], b=hrs[hrs.length-1]; const ks=[]; for(let h=a;h<=b;h++) ks.push(h); return barsChart(ks,ks.map(h=>h+'h'),[{name:'Vendas',color:'var(--must)',values:ks.map(h=>k.hours[h]||0)}])+note('Somatório das feiras do período. Mostra quando reforçar a banca e quando podes fazer uma pausa.'); })() : '<p class="muted">Sem vendas em feiras no período.</p>';
+  return panel('Ranking de feiras',tbl)+'<div style="margin-top:16px">'+panel('Quanto levar na próxima feira',recP)+'</div>'+'<div style="margin-top:16px">'+panel('Vendas por hora',hrP)+'</div>';
 }
 
 /* ===================== Feiras ===================== */
@@ -1104,6 +1371,7 @@ function renderMain(){
   const scanFocused = document.activeElement && document.activeElement.id==='scan';
   main.innerHTML = (VIEWS[ui.view]||vInicio)();
   if (ui.view==='producao' && ui.prodFocus){ const el=document.querySelector('[data-pq="'+ui.prodFocus+'"]'); ui.prodFocus=null; if(el){ el.focus(); el.scrollIntoView({block:'center'}); } }
+  if (ui.view==='estatisticas' && document.getElementById('sim_out')) simUpdate();
   if (ui.view==='caixa'){ const sc=document.getElementById('scan'); if(sc && (scanFocused || matchMedia('(pointer:fine)').matches)) sc.focus({preventScroll:true}); }
 }
 function render(){ if(!S) return; document.body.classList.toggle('pos', ui.view==='caixa'); renderNav(); renderMain(); syncStatus(); }
@@ -1174,6 +1442,9 @@ const ACT = {
   prodRegister(){ prodRegister(); },
   openFairStats(el){ ui.fairId=el.dataset.id; location.hash='feiras'; },
   statsPreset(el){ ui.stats.preset=el.dataset.k; renderMain(); },
+  statsTab(el){ ui.stats.tab=el.dataset.k; renderMain(); },
+  statsSort(el){ ui.stats.sort=el.dataset.k; renderMain(); },
+  applyRec(el){ const f=F(el.dataset.id); if(!f) return; const rec=fairRec(); let c=0; for(const x of rec.rows) if(x.n){ f.plan[x.r.id]=x.sug; c+=x.sug; } ui.fairId=f.id; commit(); location.hash='feiras'; toast('Plano preenchido com '+c+' cookies'); },
   statsGran(el){ ui.stats.gran=el.dataset.k; renderMain(); },
   addFixed(){ openModal('Custo fixo mensal','<div class="fields"><label class="f">Descrição<input id="fx_n" placeholder="Ex.: Eletricidade (parte do forno)"></label><label class="f">Valor por mês (€)<input id="fx_v" inputmode="decimal"></label></div>',{narrow:true,onSave(){ const nm=val('fx_n').trim(); if(!nm){toast('Escreve a descrição.',true);return;} S.fixedCosts.push({id:uid(),name:nm,monthly:n(val('fx_v'))}); closeModal(); commit(); }}); },
   delFixed(el){ S.fixedCosts=S.fixedCosts.filter(c=>c.id!==el.dataset.id); commit(); },
@@ -1192,6 +1463,7 @@ document.addEventListener('click', e=>{
 document.addEventListener('input', e=>{
   const t=e.target;
   if (t.dataset.input){ ui[t.dataset.input]=t.value; renderMain(); const el=document.querySelector('[data-input="'+t.dataset.input+'"]'); if(el){ el.focus(); el.setSelectionRange(el.value.length,el.value.length); } return; }
+  if (t.dataset.sim){ simUpdate(); return; }
   if (t.id==='recv'){ ui.received=t.value; const tot=cartTotal(), r=n(t.value); const c=document.querySelector('#chg .num'); if(c) c.textContent = r>=tot&&tot>0 ? eur(r-tot) : '—'; }
 });
 function softRender(){ // guarda e volta a desenhar sem perder o campo onde o foco foi parar
@@ -1206,6 +1478,7 @@ document.addEventListener('change', e=>{
   if (t.dataset.fee){ S.settings.fees[t.dataset.fee]=n(t.value); save(); return; }
   if (t.dataset.fcost){ const f=F(t.dataset.id); f.costs[t.dataset.fcost]=n(t.value); softRender(); return; }
   if (t.dataset.fplan){ const f=F(t.dataset.id); f.plan[t.dataset.fplan]=Math.max(0,Math.round(n(t.value))); softRender(); return; }
+  if (t.dataset.sim){ simUpdate(); return; }
   if (t.dataset.pq){ const d=prodDraft(); d.qty[t.dataset.pq]=Math.max(0,Math.round(n(t.value))); softRender(); return; }
   if (t.dataset.srange){ ui.stats.preset='custom'; ui.stats[t.dataset.srange]=t.value; renderMain(); return; }
   if (t.id==='importFile' && t.files[0]){ importFile(t.files[0]); t.value=''; }
