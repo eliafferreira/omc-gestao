@@ -27,7 +27,7 @@ const FAIR_COSTS = [['inscricao','Inscrição'],['combustivel','Combustível'],[
 function seed(){
   return {
     schema:1,
-    settings:{ boxPrice:0, shippingCharged:5.99, shippingCost:5.99, fees:{dinheiro:0,mbway:0,transferencia:0,cartao:0}, onlineMaterials:[], boxMaterials:[], theme:'auto', marginAlert:60, dormantDays:60, varCostPct:30, laborPct:50, goalRevenue:0, goalProfit:0 },
+    settings:{ boxPrice:0, shippingCharged:5.99, shippingCost:5.99, fees:{dinheiro:0,mbway:0,transferencia:0,cartao:0}, onlineMaterials:[], boxMaterials:[], theme:'auto', marginAlert:60, dormantDays:60, varCostPct:30, laborPct:50, pvpFactor:2, goalRevenue:0, goalProfit:0 },
     ingredients:[],
     recipes: FLAVORS.map(([name,code,color])=>({ id:uid(), name, code, color, seasonal:false, active:true, price:0, createdAt:today(),
       versions:[{v:1,date:today(),yield:1,items:[],packaging:[],notes:''}] })),
@@ -194,11 +194,12 @@ function costOf(r, v){
   for (const it of v.packaging||[]){ const ing=I(it.ingId); if(!ing) continue; const p=ppu(ing); if(p==null){missing.push(ing.name);continue;} pack += p*n(it.qty); }
   return { ingr, pack, total: ingr+pack, missing };
 }
-// PVP recomendado = ingredientes + custos variáveis (% dos ingredientes) + mão de obra (% dos ingredientes) + embalagem
+// PVP recomendado = fator × (ingredientes + custos variáveis + mão de obra) + embalagem
+// (variáveis e mão de obra são percentagens do custo dos ingredientes; fator por defeito 2)
 function pvpParts(c){
-  const vp=n(S.settings.varCostPct), lp=n(S.settings.laborPct);
-  const variable=c.ingr*vp/100, labor=c.ingr*lp/100;
-  return { ingr:c.ingr, variable, labor, pack:c.pack, vp, lp, pvp:c.ingr+variable+labor+c.pack };
+  const vp=n(S.settings.varCostPct), lp=n(S.settings.laborPct), f=S.settings.pvpFactor==null?2:n(S.settings.pvpFactor);
+  const variable=c.ingr*vp/100, labor=c.ingr*lp/100, sub=c.ingr+variable+labor;
+  return { ingr:c.ingr, variable, labor, sub, f, pack:c.pack, vp, lp, pvp:f*sub+c.pack };
 }
 function matCost(list){ let t=0; for (const m of list||[]){ const ing=I(m.ingId); const p=ing&&ppu(ing); if(p!=null) t+=p*n(m.qty); } return t; }
 // Os ingredientes são geridos fora da app (servem também para casa): só contam para o custo, não há stock deles.
@@ -506,7 +507,8 @@ function recipeModal(r){
           (c.missing.length ? '<div class="small" style="margin-top:6px;color:var(--warn)">Sem preço registado: '+esc(c.missing.join(', '))+'</div>':'')+
           (()=>{ const P=pvpParts(c); const row=(l,v,cls)=>'<div class="rl'+(cls?' '+cls:'')+'"><span>'+l+'</span><span class="num">'+eur(v)+'</span></div>';
             return '<hr class="sep"><h3 style="margin-bottom:4px">PVP recomendado</h3>'+
-              row('Ingredientes',P.ingr)+row('Custos variáveis ('+fmtN(P.vp,1)+'% dos ingredientes)',P.variable,'sub')+row('Mão de obra ('+fmtN(P.lp,1)+'% dos ingredientes)',P.labor,'sub')+row('Embalagem',P.pack,'sub')+
+              row('Ingredientes',P.ingr,'sub')+row('Custos variáveis ('+fmtN(P.vp,1)+'% dos ingredientes)',P.variable,'sub')+row('Mão de obra ('+fmtN(P.lp,1)+'% dos ingredientes)',P.labor,'sub')+
+              row('Subtotal',P.sub)+row('× '+fmtN(P.f,2),P.sub*P.f)+row('+ Embalagem',P.pack,'sub')+
               '<div class="rl tot"><span>PVP recomendado</span><span class="num" style="color:var(--bord)">'+eur(P.pvp)+'</span></div>'+
               (P.pvp>0?'<div class="row between" style="margin-top:6px"><span class="small muted">'+(price>0?'O teu preço está '+(price>=P.pvp?'<b style="color:var(--ok)">'+eur(price-P.pvp)+' acima</b>':'<b style="color:var(--bad)">'+eur(P.pvp-price)+' abaixo</b>')+' do recomendado.':'Ainda não definiste o preço de venda.')+'</span><button type="button" class="btn sm" data-usepvp="'+P.pvp.toFixed(2)+'">Usar como preço</button></div>':'')+
               '<p class="small muted" style="margin:6px 0 0">As percentagens mudam-se em Definições.</p>'; })();
@@ -1349,9 +1351,10 @@ function vDefinicoes(){
         '<div class="row between"><span class="small">Material por caixa: <b>'+matList(s.boxMaterials)+'</b> · '+eur(matCost(s.boxMaterials))+'</span><button class="btn sm" data-act="editMats" data-k="boxMaterials">Editar</button></div></div>'+
       '<div class="panel"><h2>Envios online</h2><div class="fields"><label class="f">Portes cobrados (€)'+inp('shippingCharged',s.shippingCharged)+'</label><label class="f">Custo DPD (€)'+inp('shippingCost',s.shippingCost)+'</label></div>'+
         '<div class="row between" style="margin-top:12px"><span class="small">Material por encomenda: <b>'+matList(s.onlineMaterials)+'</b> · '+eur(matCost(s.onlineMaterials))+'</span><button class="btn sm" data-act="editMats" data-k="onlineMaterials">Editar</button></div></div>'+
-      '<div class="panel"><h2>Cálculo do PVP</h2><p class="small muted" style="margin-top:0">O PVP recomendado de cada receita soma os ingredientes, estas duas percentagens (calculadas sobre o custo dos ingredientes) e a embalagem.</p><div class="fields">'+
+      '<div class="panel"><h2>Cálculo do PVP</h2><p class="small muted" style="margin-top:0">PVP recomendado = fator × (ingredientes + custos variáveis + mão de obra) + embalagem. As percentagens são calculadas sobre o custo dos ingredientes.</p><div class="fields">'+
         '<label class="f">Custos variáveis (% dos ingredientes)<input inputmode="decimal" data-set="varCostPct" value="'+fmtN(n(s.varCostPct),2).replace(/\s/g,'')+'"></label>'+
-        '<label class="f">Mão de obra (% dos ingredientes)<input inputmode="decimal" data-set="laborPct" value="'+fmtN(n(s.laborPct),2).replace(/\s/g,'')+'"></label></div></div>'+
+        '<label class="f">Mão de obra (% dos ingredientes)<input inputmode="decimal" data-set="laborPct" value="'+fmtN(n(s.laborPct),2).replace(/\s/g,'')+'"></label>'+
+        '<label class="f">Fator multiplicador<input inputmode="decimal" data-set="pvpFactor" value="'+fmtN(s.pvpFactor==null?2:n(s.pvpFactor),2).replace(/\s/g,'')+'"></label></div></div>'+
       '<div class="panel"><h2>Comissões de pagamento</h2><p class="small muted" style="margin-top:0">Percentagem cobrada em cada método (ex.: terminal de cartão).</p><div class="fields">'+PAY.map(([k,l])=>'<label class="f">'+l+' (%)<input inputmode="decimal" data-fee="'+k+'" value="'+(s.fees[k]?fmtN(s.fees[k],2).replace(/\s/g,''):'')+'" placeholder="0"></label>').join('')+'</div></div>'+
     '</div><div class="stack">'+
       '<div class="panel"><div class="row between"><h2>Custos fixos mensais</h2><button class="btn sm" data-act="addFixed">Adicionar</button></div>'+
