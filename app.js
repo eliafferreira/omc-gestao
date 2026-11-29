@@ -27,7 +27,7 @@ const FAIR_COSTS = [['inscricao','Inscrição'],['combustivel','Combustível'],[
 function seed(){
   return {
     schema:1,
-    settings:{ boxPrice:0, shippingCharged:5.99, shippingCost:5.99, fees:{dinheiro:0,mbway:0,transferencia:0,cartao:0}, onlineMaterials:[], boxMaterials:[], theme:'auto', marginAlert:60, dormantDays:60, goalRevenue:0, goalProfit:0 },
+    settings:{ boxPrice:0, shippingCharged:5.99, shippingCost:5.99, fees:{dinheiro:0,mbway:0,transferencia:0,cartao:0}, onlineMaterials:[], boxMaterials:[], theme:'auto', marginAlert:60, dormantDays:60, varCostPct:30, laborPct:50, goalRevenue:0, goalProfit:0 },
     ingredients:[],
     recipes: FLAVORS.map(([name,code,color])=>({ id:uid(), name, code, color, seasonal:false, active:true, price:0, createdAt:today(),
       versions:[{v:1,date:today(),yield:1,items:[],packaging:[],notes:''}] })),
@@ -193,6 +193,12 @@ function costOf(r, v){
   ingr /= y;
   for (const it of v.packaging||[]){ const ing=I(it.ingId); if(!ing) continue; const p=ppu(ing); if(p==null){missing.push(ing.name);continue;} pack += p*n(it.qty); }
   return { ingr, pack, total: ingr+pack, missing };
+}
+// PVP recomendado = ingredientes + custos variáveis (% dos ingredientes) + mão de obra (% dos ingredientes) + embalagem
+function pvpParts(c){
+  const vp=n(S.settings.varCostPct), lp=n(S.settings.laborPct);
+  const variable=c.ingr*vp/100, labor=c.ingr*lp/100;
+  return { ingr:c.ingr, variable, labor, pack:c.pack, vp, lp, pvp:c.ingr+variable+labor+c.pack };
 }
 function matCost(list){ let t=0; for (const m of list||[]){ const ing=I(m.ingId); const p=ing&&ppu(ing); if(p!=null) t+=p*n(m.qty); } return t; }
 // Os ingredientes são geridos fora da app (servem também para casa): só contam para o custo, não há stock deles.
@@ -450,7 +456,7 @@ function vReceitas(){
       const c=costOf(r); const price=n(r.price); const mg= price>0 ? (price-c.total)/price : NaN; const v=cur(r);
       return '<button class="rc" style="--c:'+esc(r.color||'#9E243B')+(r.active?'':';opacity:.55')+'" data-act="editRecipe" data-id="'+r.id+'">'+
         '<div class="row between" style="width:100%"><h3>'+esc(r.name)+'</h3><span class="row" style="gap:4px">'+(r.seasonal?'<span class="tag bord">Sazonal</span>':'')+(r.active?'':'<span class="tag">Inativo</span>')+'</span></div>'+
-        '<div class="kv num"><span>Custo por cookie</span><b>'+(v.items.length?eur(c.total):'—')+'</b><span>Preço de venda</span><b>'+(price?eur(price):'<span class="tag warn">definir</span>')+'</b><span>Margem</span><b>'+(isFinite(mg)&&v.items.length?pct(mg):'—')+'</b></div>'+
+        '<div class="kv num"><span>Custo por cookie</span><b>'+(v.items.length?eur(c.total):'—')+'</b><span>PVP recomendado</span><b>'+(v.items.length?eur(pvpParts(c).pvp):'—')+'</b><span>Preço de venda</span><b>'+(price?eur(price):'<span class="tag warn">definir</span>')+'</b><span>Margem</span><b>'+(isFinite(mg)&&v.items.length?pct(mg):'—')+'</b></div>'+
         '<div class="margin-bar"><i style="width:'+(isFinite(mg)&&v.items.length?Math.max(0,Math.min(1,mg))*100:0)+'%"></i></div>'+
         '<div class="small muted">Versão '+v.v+' · '+(v.items.length? v.items.length+' ingredientes · rende '+fmtN(v.yield)+'' : 'receita por preencher')+(c.missing.length?' · <span style="color:var(--warn)">sem preço: '+esc(c.missing.join(', '))+'</span>':'')+'</div>'+
       '</button>';
@@ -497,10 +503,17 @@ function recipeModal(r){
         const c = costOf(r, tmp); const price=n(val('r_price'));
         m.querySelector('#r_live').innerHTML = '<div class="grid g3 num"><div><div class="small muted">Ingredientes / cookie</div><b>'+eur(c.ingr)+'</b></div><div><div class="small muted">Embalagem / cookie</div><b>'+eur(c.pack)+'</b></div><div><div class="small muted">Custo total / cookie</div><b style="font-size:20px;color:var(--bord)">'+eur(c.total)+'</b></div></div>'+
           (price>0 ? '<div class="small" style="margin-top:8px">A '+eur(price)+' ganhas <b>'+eur(price-c.total)+'</b> por cookie (margem '+pct((price-c.total)/price)+'). Para 70% de margem o preço seria '+eur(c.total/0.3)+'.</div>' : '')+
-          (c.missing.length ? '<div class="small" style="margin-top:6px;color:var(--warn)">Sem preço registado: '+esc(c.missing.join(', '))+'</div>':'');
+          (c.missing.length ? '<div class="small" style="margin-top:6px;color:var(--warn)">Sem preço registado: '+esc(c.missing.join(', '))+'</div>':'')+
+          (()=>{ const P=pvpParts(c); const row=(l,v,cls)=>'<div class="rl'+(cls?' '+cls:'')+'"><span>'+l+'</span><span class="num">'+eur(v)+'</span></div>';
+            return '<hr class="sep"><h3 style="margin-bottom:4px">PVP recomendado</h3>'+
+              row('Ingredientes',P.ingr)+row('Custos variáveis ('+fmtN(P.vp,1)+'% dos ingredientes)',P.variable,'sub')+row('Mão de obra ('+fmtN(P.lp,1)+'% dos ingredientes)',P.labor,'sub')+row('Embalagem',P.pack,'sub')+
+              '<div class="rl tot"><span>PVP recomendado</span><span class="num" style="color:var(--bord)">'+eur(P.pvp)+'</span></div>'+
+              (P.pvp>0?'<div class="row between" style="margin-top:6px"><span class="small muted">'+(price>0?'O teu preço está '+(price>=P.pvp?'<b style="color:var(--ok)">'+eur(price-P.pvp)+' acima</b>':'<b style="color:var(--bad)">'+eur(P.pvp-price)+' abaixo</b>')+' do recomendado.':'Ainda não definiste o preço de venda.')+'</span><button type="button" class="btn sm" data-usepvp="'+P.pvp.toFixed(2)+'">Usar como preço</button></div>':'')+
+              '<p class="small muted" style="margin:6px 0 0">As percentagens mudam-se em Definições.</p>'; })();
       };
       m.addEventListener('input', live); m.addEventListener('change', e=>{ if(e.target.classList.contains('d-ing')){ e.target.parentNode.querySelector('.u').textContent=e.target.selectedOptions[0]?.dataset.u||''; } live(); });
       m.addEventListener('click', e=>{
+        const up=e.target.closest('[data-usepvp]'); if(up){ m.querySelector('#r_price').value=String(up.dataset.usepvp).replace('.',','); live(); return; }
         const add=e.target.closest('[data-add]'); if(add){ const box=m.querySelector(add.dataset.add==='ing'?'#r_items':'#r_pack'); box.insertAdjacentHTML('beforeend',dynRow(add.dataset.add)); box.lastElementChild.querySelector('.d-qty').focus(); live(); }
         const del=e.target.closest('.d-del'); if(del){ del.parentNode.remove(); live(); }
       });
@@ -1336,6 +1349,9 @@ function vDefinicoes(){
         '<div class="row between"><span class="small">Material por caixa: <b>'+matList(s.boxMaterials)+'</b> · '+eur(matCost(s.boxMaterials))+'</span><button class="btn sm" data-act="editMats" data-k="boxMaterials">Editar</button></div></div>'+
       '<div class="panel"><h2>Envios online</h2><div class="fields"><label class="f">Portes cobrados (€)'+inp('shippingCharged',s.shippingCharged)+'</label><label class="f">Custo DPD (€)'+inp('shippingCost',s.shippingCost)+'</label></div>'+
         '<div class="row between" style="margin-top:12px"><span class="small">Material por encomenda: <b>'+matList(s.onlineMaterials)+'</b> · '+eur(matCost(s.onlineMaterials))+'</span><button class="btn sm" data-act="editMats" data-k="onlineMaterials">Editar</button></div></div>'+
+      '<div class="panel"><h2>Cálculo do PVP</h2><p class="small muted" style="margin-top:0">O PVP recomendado de cada receita soma os ingredientes, estas duas percentagens (calculadas sobre o custo dos ingredientes) e a embalagem.</p><div class="fields">'+
+        '<label class="f">Custos variáveis (% dos ingredientes)<input inputmode="decimal" data-set="varCostPct" value="'+fmtN(n(s.varCostPct),2).replace(/\s/g,'')+'"></label>'+
+        '<label class="f">Mão de obra (% dos ingredientes)<input inputmode="decimal" data-set="laborPct" value="'+fmtN(n(s.laborPct),2).replace(/\s/g,'')+'"></label></div></div>'+
       '<div class="panel"><h2>Comissões de pagamento</h2><p class="small muted" style="margin-top:0">Percentagem cobrada em cada método (ex.: terminal de cartão).</p><div class="fields">'+PAY.map(([k,l])=>'<label class="f">'+l+' (%)<input inputmode="decimal" data-fee="'+k+'" value="'+(s.fees[k]?fmtN(s.fees[k],2).replace(/\s/g,''):'')+'" placeholder="0"></label>').join('')+'</div></div>'+
     '</div><div class="stack">'+
       '<div class="panel"><div class="row between"><h2>Custos fixos mensais</h2><button class="btn sm" data-act="addFixed">Adicionar</button></div>'+
