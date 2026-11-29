@@ -740,16 +740,17 @@ function prodFillFromOrders(){
   save(); toast(any?'Adicionado o que falta para as encomendas':'As encomendas já estão cobertas pelo stock');
 }
 function prodNeeds(){
-  const d=prodDraft(); const agg={}; let cost=0, total=0; const per=[];
+  const d=prodDraft(); const agg={}, packAgg={}; let cost=0, total=0; const per=[];
   for (const r of activeRecipes()){
     const q=d.qty[r.id]||0; if(!(q>0)) continue;
     const v=cur(r); const y=Math.max(n(v.yield)||1,1e-4);
     const items=(v.items||[]).map(it=>({ing:I(it.ingId), need:n(it.qty)*q/y})).filter(x=>x.ing);
     for (const x of items) agg[x.ing.id]=(agg[x.ing.id]||0)+x.need;
+    for (const it of v.packaging||[]){ const ing=I(it.ingId); if(ing) packAgg[ing.id]=(packAgg[ing.id]||0)+n(it.qty)*q; }
     const c=costOf(r).ingr*q; cost+=c; total+=q;
     per.push({r,q,batches:q/y,yield:y,items,cost:c});
   }
-  return {agg,cost,total,per};
+  return {agg,packAgg,cost,total,per};
 }
 function vProducao(){
   const d=prodDraft(); const res=reserved();
@@ -757,7 +758,7 @@ function vProducao(){
   const P=prodNeeds();
   const aggRows=Object.entries(P.agg).map(([id,need])=>({ing:I(id),need})).filter(x=>x.ing).sort((a,b)=>a.ing.name.localeCompare(b.ing.name,'pt'));
   return '<div class="head"><div><h1>Produção</h1><p>Diz quantas cookies queres fazer de cada sabor. A app soma os ingredientes de todas as receitas para saberes o que pesar e, ao registar, põe as cookies em stock.</p></div>'+
-    '<div class="row"><button class="btn" data-act="prodFill">Preencher com o que falta para encomendas</button>'+(P.total?'<button class="btn ghost" data-act="prodClear">Limpar</button>':'')+'</div></div>'+
+    '<div class="row"><button class="btn" data-act="prodFill">Preencher com o que falta para encomendas</button>'+(P.total?'<button class="btn yel" data-act="prodPDF">Folha de produção (PDF)</button><button class="btn ghost" data-act="prodClear">Limpar</button>':'')+'</div></div>'+
     '<div class="grid g2" style="align-items:start">'+
       '<div class="panel"><h2>O que vais fazer</h2>'+
         list.map(r=>{ const rv=res[r.id]||0; const noRec=!(cur(r).items||[]).length;
@@ -770,7 +771,8 @@ function vProducao(){
         '<div class="panel"><h2>Ingredientes no total</h2>'+
           (aggRows.length?'<div class="tw"><table><thead><tr><th>Ingrediente</th><th class="r">Precisas</th></tr></thead><tbody>'+
             aggRows.map(x=>{ return '<tr><td>'+esc(x.ing.name)+'</td><td class="r num"><b>'+fmtQty(x.need,x.ing.unit)+'</b></td></tr>';}).join('')+
-            '</tbody></table></div>':'<div class="empty"><b>Nada planeado</b>Escreve as quantidades à esquerda para ver a lista de ingredientes.</div>')+'</div>'+
+            '</tbody></table></div>':'<div class="empty"><b>Nada planeado</b>Escreve as quantidades à esquerda para ver a lista de ingredientes.</div>')+
+          (Object.keys(P.packAgg).length?'<h3 style="margin:14px 0 4px">Embalagem</h3><div class="tw"><table><tbody>'+Object.entries(P.packAgg).map(([id,q])=>({ing:I(id),q})).filter(x=>x.ing).sort((a,b)=>a.ing.name.localeCompare(b.ing.name,'pt')).map(x=>'<tr><td>'+esc(x.ing.name)+'</td><td class="r num"><b>'+fmtQty(x.q,x.ing.unit)+'</b></td></tr>').join('')+'</tbody></table></div>':'')+'</div>'+
         (P.per.length?'<div class="panel"><h2>Por receita</h2>'+P.per.map(p=>'<details style="border-top:1px solid var(--line);padding:10px 0"><summary style="cursor:pointer;display:flex;justify-content:space-between;gap:10px"><span><span class="swatch" style="background:'+esc(p.r.color)+'"></span><b>'+esc(p.r.name)+'</b> · '+p.q+' cookies</span><span class="small muted">'+(p.yield>1?fmtN(p.batches,2)+' lote'+(p.batches===1?'':'s')+' · ':'')+eur(p.cost)+'</span></summary>'+
           (p.items.length?'<table style="margin-top:6px"><tbody>'+p.items.map(x=>'<tr><td>'+esc(x.ing.name)+'</td><td class="r num"><b>'+fmtQty(x.need,x.ing.unit)+'</b></td></tr>').join('')+'</tbody></table>':'<p class="small muted">Sem ingredientes na receita.</p>')+
           (cur(p.r).notes?'<p class="small muted" style="margin:6px 0 0">'+esc(cur(p.r).notes)+'</p>':'')+'</details>').join('')+'</div>':'')+
@@ -787,6 +789,94 @@ async function prodRegister(){
   commit(); toast(P.total+' cookies adicionadas ao stock');
 }
 
+
+/* ===================== Folha de produção em PDF ===================== */
+const JSPDF_URL='https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js';
+let jsPDFP=null;
+function loadJsPDF(){
+  if (window.jspdf) return Promise.resolve(window.jspdf.jsPDF);
+  if (!jsPDFP) jsPDFP=new Promise((res,rej)=>{ const sc=document.createElement('script'); sc.src=JSPDF_URL; sc.onload=()=>res(window.jspdf.jsPDF); sc.onerror=()=>{ jsPDFP=null; rej(new Error('jspdf')); }; document.head.appendChild(sc); });
+  return jsPDFP;
+}
+async function prodPDF(){
+  const P=prodNeeds(); if(!P.total) return;
+  let JsPDF; try { JsPDF=await loadJsPDF(); } catch(e){ toast('Não foi possível preparar o PDF. Tenta outra vez com ligação à internet.', true); return; }
+  const doc=new JsPDF({unit:'mm',format:'a4'});
+  const W=210,H=297,M=15, CW=W-2*M;
+  const T=x=>String(x??'').replace(/[\u00A0\u202F]/g,' ');
+  const BORD=[158,36,59], MUST=[243,208,114], INK=[58,26,20], MUTED=[123,90,76], LINE=[226,201,162], SOFT=[251,243,228];
+  const hex=h=>{ const m=/^#?([0-9a-f]{6})$/i.exec(h||''); if(!m) return BORD; const v=parseInt(m[1],16); return [v>>16&255,v>>8&255,v&255]; };
+  const now=new Date(); const dstr=now.toLocaleDateString('pt-PT',{day:'2-digit',month:'2-digit',year:'numeric'});
+  let y=0;
+  const bottom=H-M-8;
+  const topSmall=()=>{ doc.setFillColor(...BORD); doc.rect(0,0,W,10,'F'); doc.setFont('helvetica','bold'); doc.setFontSize(9); doc.setTextColor(...MUST); doc.text('Oh My Cookie · Folha de produção',M,6.6); doc.setTextColor(255,243,220); doc.text(dstr,W-M,6.6,{align:'right'}); y=20; };
+  const ensure=h=>{ if (y+h>bottom){ doc.addPage(); topSmall(); } };
+  const section=(title,sub)=>{ ensure(16); y+=2; doc.setFont('helvetica','bold'); doc.setFontSize(13); doc.setTextColor(...BORD); doc.text(T(title),M,y); if(sub){ doc.setFont('helvetica','normal'); doc.setFontSize(9); doc.setTextColor(...MUTED); doc.text(T(sub),W-M,y,{align:'right'}); } y+=2.5; doc.setDrawColor(...BORD); doc.setLineWidth(0.5); doc.line(M,y,W-M,y); y+=6; };
+  const box=(x,yy)=>{ doc.setDrawColor(...MUTED); doc.setLineWidth(0.3); doc.rect(x,yy-3.6,4.2,4.2); };
+  const line=()=>{ doc.setDrawColor(...LINE); doc.setLineWidth(0.2); doc.line(M,y+2.2,W-M,y+2.2); };
+  // cabeçalho
+  doc.setFillColor(...BORD); doc.rect(0,0,W,34,'F');
+  doc.setFillColor(...MUST); for (let i=0;i<W/6;i++){ if(i%2===0) doc.rect(i*6,34,6,3,'F'); }
+  doc.setFont('helvetica','bold'); doc.setFontSize(24); doc.setTextColor(...MUST); doc.text('Oh My Cookie',M,16);
+  doc.setFont('helvetica','normal'); doc.setFontSize(12); doc.setTextColor(255,243,220); doc.text('Folha de produção',M,24);
+  doc.setFontSize(10); doc.text(T(dstr),W-M,16,{align:'right'}); doc.text(T(P.total+' cookies · '+P.per.length+' sabores'),W-M,24,{align:'right'});
+  y=46;
+  // resumo
+  doc.setFillColor(...SOFT); doc.setDrawColor(...LINE); doc.roundedRect(M,y-6,CW,14,2,2,'FD');
+  doc.setFontSize(10); doc.setTextColor(...MUTED); doc.setFont('helvetica','normal');
+  doc.text('Total de cookies',M+5,y-0.5); doc.text('Custo em ingredientes',M+CW/3+5,y-0.5); doc.text('Sabores',M+2*CW/3+5,y-0.5);
+  doc.setFont('helvetica','bold'); doc.setFontSize(12); doc.setTextColor(...INK);
+  doc.text(String(P.total),M+5,y+5); doc.text(T(eur(P.cost)),M+CW/3+5,y+5); doc.text(String(P.per.length),M+2*CW/3+5,y+5);
+  y+=18;
+  // 1. cookies
+  const per=P.per.slice().sort((a,b)=>a.r.name.localeCompare(b.r.name,'pt'));
+  section('Cookies a fazer', 'marca quando estiver feito');
+  doc.setFontSize(9); doc.setFont('helvetica','bold'); doc.setTextColor(...MUTED);
+  doc.text('Sabor',M+14,y); doc.text('Quantidade',M+110,y,{align:'right'}); doc.text('Lotes',M+150,y,{align:'right'}); y+=6;
+  for (const p of per){
+    ensure(9); box(M+1,y); doc.setFillColor(...hex(p.r.color)); doc.circle(M+10,y-1.5,1.8,'F');
+    doc.setFont('helvetica','bold'); doc.setFontSize(11); doc.setTextColor(...INK); doc.text(T(p.r.name),M+14,y);
+    doc.text(String(p.q),M+110,y,{align:'right'});
+    doc.setFont('helvetica','normal'); doc.setFontSize(10); doc.setTextColor(...MUTED);
+    doc.text(T(p.yield>1?fmtN(p.batches,2)+' de '+fmtN(p.yield,0):'—'),M+150,y,{align:'right'});
+    line(); y+=8;
+  }
+  // 2. ingredientes no total
+  const agg=Object.entries(P.agg).map(([id,need])=>({ing:I(id),need})).filter(x=>x.ing).sort((a,b)=>a.ing.name.localeCompare(b.ing.name,'pt'));
+  const pk=Object.entries(P.packAgg).map(([id,need])=>({ing:I(id),need})).filter(x=>x.ing).sort((a,b)=>a.ing.name.localeCompare(b.ing.name,'pt'));
+  const list=(rows)=>{ // duas colunas para poupar papel
+    const half=Math.ceil(rows.length/2), colW=CW/2;
+    for (let i=0;i<half;i++){
+      ensure(8);
+      [rows[i],rows[i+half]].forEach((x,c)=>{ if(!x) return; const x0=M+c*colW;
+        box(x0+1,y); doc.setFont('helvetica','normal'); doc.setFontSize(10.5); doc.setTextColor(...INK); doc.text(T(x.ing.name),x0+8,y);
+        doc.setFont('helvetica','bold'); doc.text(T(fmtQty(x.need,x.ing.unit)),x0+colW-6,y,{align:'right'}); });
+      line(); y+=7.5;
+    }
+  };
+  if (agg.length){ y+=4; section('Ingredientes no total','para compras e pesagem'); list(agg); }
+  if (pk.length){ y+=4; section('Embalagem'); list(pk); }
+  // 3. por receita
+  y+=4; section('Por receita');
+  for (const p of per){
+    const v=cur(p.r); const notes=(v.notes||'').trim(); const nl=notes?doc.splitTextToSize(T(notes),CW-8):[];
+    ensure(14+Math.max(1,p.items.length)*6+nl.length*4.5);
+    doc.setFillColor(...SOFT); doc.rect(M,y-5,CW,8,'F'); doc.setFillColor(...hex(p.r.color)); doc.rect(M,y-5,2.2,8,'F');
+    doc.setFont('helvetica','bold'); doc.setFontSize(11.5); doc.setTextColor(...INK); doc.text(T(p.r.name+' · '+p.q+' cookies'),M+5,y);
+    doc.setFont('helvetica','normal'); doc.setFontSize(9.5); doc.setTextColor(...MUTED);
+    doc.text(T((p.yield>1?fmtN(p.batches,2)+(Math.abs(p.batches-1)<1e-9?' lote':' lotes')+' de '+fmtN(p.yield,0)+' · ':'')+'versão '+v.v),W-M-3,y,{align:'right'}); y+=8;
+    if (!p.items.length){ doc.setFontSize(10); doc.text('Receita sem ingredientes registados.',M+5,y); y+=6; }
+    for (const x of p.items){ ensure(6); box(M+5,y); doc.setFont('helvetica','normal'); doc.setFontSize(10.5); doc.setTextColor(...INK); doc.text(T(x.ing.name),M+12,y); doc.setFont('helvetica','bold'); doc.text(T(fmtQty(x.need,x.ing.unit)),M+110,y,{align:'right'}); y+=6; }
+    if (nl.length){ doc.setFont('helvetica','italic'); doc.setFontSize(9.5); doc.setTextColor(...MUTED); doc.text(nl,M+5,y); y+=nl.length*4.5; }
+    y+=5;
+  }
+  // rodapé
+  const pages=doc.getNumberOfPages();
+  for (let i=1;i<=pages;i++){ doc.setPage(i); doc.setFont('helvetica','normal'); doc.setFontSize(8.5); doc.setTextColor(...MUTED);
+    doc.text(T('Gerado em '+dstr+' '+now.toLocaleTimeString('pt-PT',{hour:'2-digit',minute:'2-digit'})),M,H-8); doc.text('Página '+i+' de '+pages,W-M,H-8,{align:'right'}); }
+  doc.save('folha-producao-'+today()+'.pdf');
+  toast('Folha de produção exportada');
+}
 /* ===================== Estatísticas (página CFO) ===================== */
 const PRESETS=[['30d','30 dias'],['mes','Este mês'],['mesant','Mês passado'],['3m','3 meses'],['ano','Este ano'],['tudo','Tudo']];
 const STABS=[['resumo','Resumo'],['sabores','Sabores'],['clientes','Clientes'],['custos','Custos e preços'],['metas','Metas e previsões'],['feiras','Feiras']];
@@ -1470,6 +1560,7 @@ const ACT = {
   prodFill(el){ prodFillFromOrders(); if(el.dataset.go) location.hash='producao'; else renderMain(); },
   prodClear(){ S.prodDraft={qty:{}}; save(); renderMain(); },
   prodRegister(){ prodRegister(); },
+  prodPDF(){ prodPDF(); },
   openFairStats(el){ ui.fairId=el.dataset.id; location.hash='feiras'; },
   statsPreset(el){ ui.stats.preset=el.dataset.k; renderMain(); },
   statsTab(el){ ui.stats.tab=el.dataset.k; renderMain(); },
