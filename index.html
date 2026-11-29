@@ -219,6 +219,10 @@ details summary{list-style:none}
 .pbar{height:14px;border-radius:10px;background:var(--panel-2);overflow:hidden;border:1px solid var(--line);margin-top:6px}
 .pbar i{display:block;height:100%;background:repeating-linear-gradient(-45deg,var(--must) 0 10px,#E8BB57 10px 20px)}
 .pbar.done i{background:var(--ok)}
+.thsort{border:0;background:none;padding:0;font:inherit;color:inherit;cursor:pointer;white-space:nowrap}
+.thsort:hover,.thsort.on{color:var(--ink)}
+.thsort span{opacity:.6;font-size:11px}
+.thsort.on span{opacity:1;color:var(--bord)}
 
 /* ---------- login & sync ---------- */
 body:not(.in) .app, body:not(.in) .mnav{display:none}

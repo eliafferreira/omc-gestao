@@ -383,22 +383,43 @@ function orderLi(o){
 }
 
 /* ===================== Ingredientes ===================== */
+function lastPurchase(i){ // compra mais recente por data (em empate, a última registada)
+  let best=null; for (const p of i.purchases||[]) if (!best || (p.date||'')>=(best.date||'')) best=p; return best;
+}
+const ING_SORT = {
+  name:  i=>i.name.toLocaleLowerCase('pt'),
+  kind:  i=>i.kind==='embalagem'?1:0,
+  price: i=>{ const p=ppu(i); return p==null?null:(i.unit==='un'?p:p*1000); },   // €/kg, €/L ou €/un, como aparece na tabela
+  store: i=>{ const l=lastPurchase(i); return l&&l.store?l.store.toLocaleLowerCase('pt'):null; },
+  date:  i=>{ const l=lastPurchase(i); return l?l.date||null:null; }
+};
 function vIngredientes(){
   const q = ui.ingQ.toLowerCase();
-  const list = S.ingredients.filter(i=>(ui.ingKind==='todos'||i.kind===ui.ingKind) && i.name.toLowerCase().includes(q)).sort((a,b)=>a.name.localeCompare(b.name,'pt'));
+  const so = ui.ingSort || (ui.ingSort={k:'name',dir:1});
+  const key = ING_SORT[so.k] || ING_SORT.name;
+  const list = S.ingredients.filter(i=>(ui.ingKind==='todos'||i.kind===ui.ingKind) && i.name.toLowerCase().includes(q)).sort((a,b)=>{
+    const A=key(a), B=key(b);
+    if (A==null && B==null) return a.name.localeCompare(b.name,'pt');
+    if (A==null) return 1; if (B==null) return -1;          // sem valor fica sempre no fim
+    const c = typeof A==='number' ? A-B : String(A).localeCompare(String(B),'pt');
+    return (c||a.name.localeCompare(b.name,'pt')) * (c?so.dir:1);
+  });
+  const th=(k,l,cls)=>'<th'+(cls?' class="'+cls+'"':'')+' aria-sort="'+(so.k===k?(so.dir>0?'ascending':'descending'):'none')+'"><button class="thsort'+(so.k===k?' on':'')+'" data-act="ingSort" data-k="'+k+'">'+l+'<span aria-hidden="true">'+(so.k===k?(so.dir>0?' ▲':' ▼'):' ↕')+'</span></button></th>';
+  const sortLabels={name:'nome',kind:'tipo',price:'preço',store:'loja',date:'data'};
   return '<div class="head"><div><h1>Ingredientes</h1><p>Regista os preços como vêm no talão. O preço por kg, litro ou unidade é calculado sozinho e o histórico fica guardado. Servem só para calcular custos; as quantidades em casa ficam contigo.</p></div>'+
     '<div class="row"><button class="btn pri" data-act="newIng">Novo ingrediente</button></div></div>'+
     '<div class="panel"><div class="row between" style="margin-bottom:12px">'+
       '<div class="row"><input class="search" type="search" placeholder="Procurar" value="'+esc(ui.ingQ)+'" data-input="ingQ" aria-label="Procurar ingredientes">'+
       '<div class="seg">'+[['todos','Todos'],['ingrediente','Ingredientes'],['embalagem','Embalagem']].map(([k,l])=>'<button data-act="ingKind" data-k="'+k+'" aria-pressed="'+(ui.ingKind===k)+'">'+l+'</button>').join('')+'</div></div>'+
-      '<span class="small muted">'+S.ingredients.length+' registados</span></div>'+
-    (list.length ? '<div class="tw"><table><thead><tr><th>Nome</th><th>Tipo</th><th class="r">Preço atual</th><th>Última compra</th><th></th></tr></thead><tbody>'+
-      list.map(i=>{ const last=(i.purchases||[]).slice(-1)[0]; const tr=priceTrend(i);
+      '<span class="small muted">'+S.ingredients.length+' registados · ordenado por '+sortLabels[so.k]+(so.dir>0?'':' (inverso)')+'</span></div>'+
+    (list.length ? '<div class="tw"><table><thead><tr>'+th('name','Nome')+th('kind','Tipo')+th('price','Preço atual','r')+th('store','Loja')+th('date','Última compra')+'<th></th></tr></thead><tbody>'+
+      list.map(i=>{ const last=lastPurchase(i); const tr=priceTrend(i);
         return '<tr><td><b>'+esc(i.name)+'</b></td><td><span class="tag">'+(i.kind==='embalagem'?'Embalagem':'Ingrediente')+'</span></td>'+
         '<td class="r num">'+fmtPPU(i)+(tr? ' <span class="tag '+(tr>0?'bad':'ok')+'">'+(tr>0?'+':'')+pct(tr)+'</span>':'')+'</td>'+
-        '<td class="small muted">'+(last? fmtDate(last.date)+(last.store?' · '+esc(last.store):'') : '—')+'</td>'+
+        '<td>'+(last&&last.store?esc(last.store):'<span class="muted">—</span>')+'</td>'+
+        '<td class="small muted" style="white-space:nowrap">'+(last?fmtDate(last.date):'—')+'</td>'+
         '<td class="r" style="white-space:nowrap"><button class="btn sm yel" data-act="purchase" data-id="'+i.id+'">Novo preço</button> <button class="btn sm ghost" data-act="editIng" data-id="'+i.id+'">Editar</button></td></tr>'; }).join('')+
-      '</tbody></table></div>'
+      '</tbody></table></div>'+(so.k==='price'?'<p class="small muted" style="margin:10px 0 0">Os preços são comparados tal como aparecem (€/kg, €/L ou €/un), por isso ingredientes em unidades diferentes não são diretamente comparáveis.</p>':'')
     : '<div class="empty"><b>'+(S.ingredients.length?'Nada encontrado':'Ainda sem ingredientes')+'</b>'+(S.ingredients.length?'Experimenta outra pesquisa.':'Começa pela farinha, manteiga, açúcar, ovos e chocolates. Inclui também embalagens como sacos, autocolantes e caixas.')+'</div>')+
     '</div>';
 }
@@ -1520,6 +1541,7 @@ const ACT = {
     S.ingredients=S.ingredients.filter(x=>x!==i); closeModal(); commit(); toast('Ingrediente apagado'); },
   delPurchase(el){ const i=I(el.dataset.ing); i.purchases=i.purchases.filter(p=>p.id!==el.dataset.id); save(); ingModal(i); toast('Compra apagada (o stock não foi alterado)'); },
   ingKind(el){ ui.ingKind=el.dataset.k; renderMain(); },
+  ingSort(el){ const k=el.dataset.k; const so=ui.ingSort||{k:'name',dir:1}; ui.ingSort = so.k===k ? {k,dir:-so.dir} : {k,dir:(k==='date'||k==='price')?-1:1}; renderMain(); },
   newRecipe(){ recipeModal(); }, editRecipe(el){ const r=R(el.dataset.id); if(r) recipeModal(r); },
   async delRecipe(el){ const r=R(el.dataset.id); const ok=await ask('Apagar '+r.name+'?','Se só deixou de o vender, é melhor desmarcar “Ativo” para manter o histórico.','Apagar'); if(!ok) return;
     S.recipes=S.recipes.filter(x=>x!==r); delete S.stock[r.id]; closeModal(); commit(); toast('Sabor apagado'); },
