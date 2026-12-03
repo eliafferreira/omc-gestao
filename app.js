@@ -55,7 +55,9 @@ let db;
 try { db = initializeFirestore(fbApp, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
 catch(e){ console.warn('Cache offline indisponível', e); db = getFirestore(fbApp); }
 const COLLS = ['ingredients','recipes','orders','customers','fairs','movements','fixedCosts'];
-const META_KEYS = ['schema','settings','stock','counters','posFairId','prodDraft'];
+// O stock NÃO é gravado: é sempre calculado a partir dos movimentos (cada um é um documento próprio),
+// para que dois dispositivos nunca escrevam por cima um do outro.
+const META_KEYS = ['schema','settings','counters','posFairId','prodDraft'];
 let synced = null, pending = 0, unsubs = [], pendingRender = false, renderT = null;
 function metaOf(s){ const o={}; for (const k of META_KEYS) if (s[k]!==undefined) o[k]=s[k]; return JSON.stringify(o); }
 function snap(s){ const out={meta:metaOf(s)}; for (const c of COLLS){ const m=new Map(); for (const it of s[c]||[]) if (it && it.id) m.set(it.id, JSON.stringify(it)); out[c]=m; } return out; }
@@ -155,8 +157,21 @@ const cur = r => r.versions[r.versions.length-1];
 const activeRecipes = () => S.recipes.filter(r=>r.active);
 const boxFlavors = () => S.recipes.filter(r=>r.active && !r.seasonal);
 function st(rid){ return S.stock[rid] || (S.stock[rid] = {qty:0}); }
+const FRESH_RE=/(\d+) feitas na hora/;
+function ledgerStock(){
+  const m={};
+  for (const v of S.movements){
+    if (!v.recipeId || v.type==='compra' || v.type==='ajuste_ing') continue;
+    if (v.type==='quebra' && v.fair) continue;            // sobras de feira: já saíram do stock ao carregar a feira
+    let q=Number(v.qty)||0;
+    if ((v.type==='feira'||v.type==='saida') && !v.freshLogged){ const x=FRESH_RE.exec(v.note||''); if(x) q+=Number(x[1]); } // as feitas na hora não passaram pelo stock
+    m[v.recipeId]=(m[v.recipeId]||0)+q;
+  }
+  return m;
+}
+function recalcStock(){ const m=ledgerStock(); const out={}; for (const r of S.recipes) out[r.id]={qty:m[r.id]||0}; for (const k in m) if(!out[k]) out[k]={qty:m[k]}; S.stock=out; }
 const stq = rid => st(rid).qty;
-function mov(o){ S.movements.unshift(Object.assign({id:uid(), date:nowISO()}, o)); if (S.movements.length>3000) S.movements.length=3000; }
+function mov(o){ S.movements.unshift(Object.assign({id:uid(), date:nowISO()}, o));  }
 
 /* ===================== Unidades & preços ===================== */
 const UNIT_OPTS = { g:[['kg',1000],['g',1]], ml:[['L',1000],['ml',1]], un:[['un',1],['dúzia',12]] };
@@ -251,7 +266,8 @@ async function deductOrder(o){
     if (need>0) consumeIngredients(r,need);
     consumePackaging(r,counts[rid]);
     goods += costOf(r).total*counts[rid];
-    mov({type:'saida', recipeId:rid, qty:-counts[rid], note:'Encomenda #'+o.number+(need>0?' · '+need+' feitas na hora':'')});
+    if (need>0) mov({type:'producao', recipeId:rid, qty:need, note:'Feitas na hora · encomenda #'+o.number});
+    mov({type:'saida', recipeId:rid, qty:-counts[rid], freshLogged:true, note:'Encomenda #'+o.number+(need>0?' · '+need+' feitas na hora':'')});
   }
   const bx=orderBoxes(o);
   goods += matCost(S.settings.onlineMaterials) + matCost(S.settings.boxMaterials)*bx;
@@ -672,7 +688,7 @@ function orderModal(o){
       const prevStatus=o.status;
       Object.assign(o,tmp,{customerId:cid});
       if (o.paid && !o.paidAt) o.paidAt=nowISO();
-      if (isNew){ S.counters.order=(S.counters.order||0)+1; o.number=S.counters.order; o.id=uid(); o.createdAt=nowISO(); }
+      if (isNew){ S.counters.order=Math.max(S.counters.order||0, ...S.orders.map(x=>x.number||0))+1; o.number=S.counters.order; o.id=uid(); o.createdAt=nowISO(); }
       if (['pronta','enviada','entregue'].includes(o.status) && !o.stockDone){
         if (isNew) S.orders.push(o);
         const ok = await deductOrder(o);
@@ -1381,7 +1397,8 @@ async function loadFair(f){
   if(!ok) return;
   for(const x of rows){ st(x.r.id).qty-=x.fs; if(x.fresh) consumeIngredients(x.r,x.fresh); consumePackaging(x.r,x.q);
     f.loaded[x.r.id]=x.q; f.unitCost[x.r.id]=costOf(x.r).total; f.unitPrice[x.r.id]=n(x.r.price);
-    mov({type:'feira',fairId:f.id,recipeId:x.r.id,qty:-x.q,note:f.name+(x.fresh?' · '+x.fresh+' feitas na hora':'')}); }
+    if (x.fresh) mov({type:'producao',fairId:f.id,recipeId:x.r.id,qty:x.fresh,note:'Feitas na hora · '+f.name});
+    mov({type:'feira',fairId:f.id,freshLogged:true,recipeId:x.r.id,qty:-x.q,note:f.name+(x.fresh?' · '+x.fresh+' feitas na hora':'')}); }
   f.boxPrice=n(S.settings.boxPrice); f.boxContents=boxFlavors().map(r=>r.id).filter(id=>f.loaded[id]);
   f.status='aberta'; f.openedAt=nowISO(); S.posFairId=f.id; ui.cart=[];
   save(); location.hash='caixa'; render();
@@ -1498,7 +1515,10 @@ function importFile(file){
   rd.onload=async ()=>{ let d; try{ d=JSON.parse(rd.result); }catch(e){ toast('Esse ficheiro não é um JSON válido.',true); return; }
     if(!d||!Array.isArray(d.recipes)||!Array.isArray(d.ingredients)){ toast('Esse JSON não é um backup da Oh My Cookie.',true); return; }
     const ok=await ask('Importar backup?','Todos os dados na cloud são substituídos por <b>'+d.recipes.length+' receitas, '+(d.orders||[]).length+' encomendas e '+(d.customers||[]).length+' clientes</b>.','Importar');
-    if(!ok) return; S=migrate(d); applyTheme(); commit(); toast('Backup importado'); };
+    if(!ok) return; S=migrate(d);
+    const want=S.stock||{}; const have=ledgerStock();
+    for (const rid in want){ const diff=(Number(want[rid].qty)||0)-(have[rid]||0); if(diff) mov({type:'ajuste',recipeId:rid,qty:diff,note:'Acerto ao importar backup'}); }
+    applyTheme(); commit(); toast('Backup importado'); };
   rd.readAsText(file);
 }
 function applyTheme(){ const t=S.settings.theme; if(t==='light'||t==='dark') document.documentElement.dataset.theme=t; else delete document.documentElement.dataset.theme; }
@@ -1506,6 +1526,7 @@ function applyTheme(){ const t=S.settings.theme; if(t==='light'||t==='dark') doc
 /* ===================== Render & router ===================== */
 const VIEWS = { inicio:vInicio, producao:vProducao, estatisticas:vEstatisticas, ingredientes:vIngredientes, receitas:vReceitas, stock:vStock, encomendas:vEncomendas, clientes:vClientes, feiras:vFeiras, definicoes:vDefinicoes, caixa:vCaixa };
 function renderMain(){
+  if (S) recalcStock();
   const main=document.getElementById('main');
   const scanFocused = document.activeElement && document.activeElement.id==='scan';
   main.innerHTML = (VIEWS[ui.view]||vInicio)();
@@ -1513,7 +1534,7 @@ function renderMain(){
   if (ui.view==='estatisticas' && document.getElementById('sim_out')) simUpdate();
   if (ui.view==='caixa'){ const sc=document.getElementById('scan'); if(sc && (scanFocused || matchMedia('(pointer:fine)').matches)) sc.focus({preventScroll:true}); }
 }
-function render(){ if(!S) return; document.body.classList.toggle('pos', ui.view==='caixa'); renderNav(); renderMain(); syncStatus(); }
+function render(){ if(!S) return; recalcStock(); document.body.classList.toggle('pos', ui.view==='caixa'); renderNav(); renderMain(); syncStatus(); }
 function route(){
   if (!S) return;
   const h=(location.hash||'').replace('#','');
@@ -1560,7 +1581,9 @@ const ACT = {
     if(!ok) return;
     const back = lq && askD.querySelector('#df_back')?.checked;
     if (back) for (const rid in f.loaded) st(rid).qty += f.loaded[rid]||0;
-    S.movements = S.movements.filter(m => !(m.fairId===f.id || (m.type==='feira' && (m.note||'').startsWith(f.name)) || (m.fair && m.note==='Sobra · '+f.name)));
+    const ofFair = m => m.fairId===f.id || (m.type==='feira' && (m.note||'').startsWith(f.name)) || (m.fair && m.note==='Sobra · '+f.name);
+    // sem devolver: as cookies continuam fora do stock, por isso só saem as sobras (estatísticas)
+    S.movements = S.movements.filter(m => !(ofFair(m) && (back || m.type==='quebra')));
     S.fairs=S.fairs.filter(x=>x!==f); if(S.posFairId===f.id) S.posFairId=null; ui.fairId=null; commit(); toast('Feira apagada'); },
   posAdd(el){ posAddRecipe(el.dataset.id); }, posBox(){ posAddBox(); },
   posInc(el){ const c=ui.cart[+el.dataset.i]; const f=posFair(); if(!c||!f) return;
